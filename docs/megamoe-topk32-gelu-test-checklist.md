@@ -722,6 +722,107 @@ C03 的级联 GMM1 使用 CANN GroupedMatmulActivationQuant 与 GELU tanh。融�
 
 SwiGLU 的 A8W4/A8W8 在 BS4096 的整批对称区超限。A8W4 可用 G 方法先测计时。A8W8 的同窗版本，以及按完整 BS 的精度验证，待对应入口。
 
+## 大用例全 EP 用例清单
+
+L 组为每卡 BS39280、H4096、I1536、E800、K25、S0、balanced 的大用例，共 4 个 Case × EP4/8/16/32，合计 16 个组合，与[分平台矩阵](#分平台-ep-验收矩阵)的“大用例”行一致。固定口径为 `warmup=1`、`iters=3`、`seed=1234`、`check_tokens=0`。A 臂为 GELU 提前加权（`topk_weights_type=1`，GMM1 K/N 4096/1536），B 臂为 SwiGLU 后加权（`topk_weights_type=0`，GMM1 K/N 4096/3072），两臂 GMM2 均为 1536/4096。精度采用双参考，`accuracy_cascade=prefill`；性能两臂各跑独立正式轮，GELU Prefill 级联以 A 臂模型单独运行。
+
+| Case | 平台 | 精度 | 后端 | 参考预设 |
+| --- | --- | --- | --- | --- |
+| `L01` | UBX | A8W4（fp8xfp4） | EP32 为 `mte_roce`，EP4/8/16 为 `mte` | [L01.json](../experiments/megamoe/scripts/configs/l0/L01.json) |
+| `L02` | UBX | A8W8（fp8xfp8） | 同上 | [L02.json](../experiments/megamoe/scripts/configs/l0/L02.json) |
+| `L04` | 950POD | A8W4（fp8xfp4） | `mte` | [L04.json](../experiments/megamoe/scripts/configs/l0/L04.json) |
+| `L05` | 950POD | A8W8（fp8xfp8） | `mte` | [L05.json](../experiments/megamoe/scripts/configs/l0/L05.json) |
+
+四份预设都是 EP32 拓扑。EP4/8/16 用[矩阵入口](../experiments/megamoe/scripts/acceptance_cases.py)生成运行 JSON，脚本按 EP 裁剪节点数和 `master_addr`，模型、精度、路由和外层参数保持不变；EP4 在生成阶段即被拒绝。
+
+### UBX 全 EP 用例
+
+EP8、EP16 在 `90.90.93.84` 单机运行，EP32 由 `.84` 通过 SSH 拉起 `.188`。EP8/EP16 使用本机 `mte` 后端，EP32 使用 `mte_roce`。
+
+| Case | EP | 每卡专家 | 节点 × 卡 | 可生成阶段 | planned 作业 | 阻塞或替代 |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| `L01` | 4 | 200 | 1 × 4 | 无 | 无 | 全部阻塞：E800 / EP4 = 200 个本地专家，超过每 rank 上限 128 |
+| `L01` | 8 | 100 | 1 × 8 | full、accuracy、perf、memory、prefill | gelu-accuracy、swiglu-accuracy、gelu、swiglu、native-overlap、gelu-prefill | 无 |
+| `L01` | 16 | 50 | 1 × 16 | 同上 | 同上 | 无 |
+| `L01` | 32 | 25 | 2 × 16 | 同上 | 同上，`mte_roce` 下 timer 可用 | 无 |
+| `L02` | 4 | 200 | 1 × 4 | 无 | 无 | 全部阻塞：E800 / EP4 = 200 个本地专家，超过每 rank 上限 128 |
+| `L02` | 8 | 100 | 1 × 8 | full、accuracy、perf、memory、prefill | gelu-accuracy、swiglu-accuracy、gelu、swiglu、gelu-prefill | native-overlap 阻塞：MTE A8W8 无设备 timer，性能轮关闭 timer |
+| `L02` | 16 | 50 | 1 × 16 | 同上 | 同上 | 同 EP8 |
+| `L02` | 32 | 25 | 2 × 16 | 同上 | gelu-accuracy、swiglu-accuracy、gelu、swiglu、native-overlap、gelu-prefill | 无；`mte_roce` 下 timer 与首窗对照可用 |
+
+### 950POD 全 EP 用例
+
+EP8 在 B05 单机运行，EP16 用 os1、os2，EP32 用 os1、os2、os7、os8，均由主节点 `177.22.21.1` 一次启动。A8W4 的融合性能轮开 timer，A8W8 的 MTE 路径无设备 timer。
+
+| Case | EP | 每卡专家 | 节点 × 卡 | 可生成阶段 | planned 作业 | 阻塞或替代 |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| `L04` | 4 | 200 | 1 × 4 | 无 | 无 | 全部阻塞：E800 / EP4 = 200 个本地专家，超过每 rank 上限 128 |
+| `L04` | 8 | 100 | 1 × 8 | full、accuracy、perf、memory、prefill | gelu-accuracy、swiglu-accuracy、gelu、swiglu、paired、native-overlap、gelu-prefill | all-window-overlap 阻塞：需两臂逐窗打点，原生 timer 只保留首窗 |
+| `L04` | 16 | 50 | 2 × 8 | 同上 | 同上 | 同 EP8 |
+| `L04` | 32 | 25 | 4 × 8 | 同上 | gelu-accuracy、gelu、paired、gelu-prefill | swiglu-accuracy 阻塞：整批对称区超限，无同窗全量双参考入口；B 臂融合由 paired 同窗替代；all-window-overlap 阻塞 |
+| `L05` | 4 | 200 | 1 × 4 | 无 | 无 | 全部阻塞：E800 / EP4 = 200 个本地专家，超过每 rank 上限 128 |
+| `L05` | 8 | 100 | 1 × 8 | full、accuracy、perf、memory、prefill | gelu-accuracy、swiglu-accuracy、gelu、swiglu、gelu-prefill | all-window-overlap 阻塞：MTE A8W8 无设备 timer |
+| `L05` | 16 | 50 | 2 × 8 | 同上 | 同上 | 同 EP8 |
+| `L05` | 32 | 25 | 4 × 8 | 同上 | gelu-accuracy、gelu、gelu-prefill | swiglu-accuracy 阻塞：整批对称区超限；swiglu 性能阻塞：配对分窗入口仅支持 A8W4；all-window-overlap 阻塞 |
+
+EP4 的四个组合在矩阵入口无法生成配置，直接运行 L0 也会因每卡 200 个专家被拒绝。其余组合若某个作业在运行期不可比（例如两臂实测首窗不同），该作业记 `unsupported`，其余作业继续，整轮状态记为 `partial`。
+
+### 作业与产出
+
+`full` 依次执行两个精度臂、两个融合性能臂（950POD A8W4 另加配对）、首窗对照和 GELU Prefill 级联；也可用 `--phase` 或 `--only` 只跑其中一类。plan 预览只解析配置，不启动 worker、不接触对端。
+
+| 作业 | 生成条件 | 关键设置 | 产出文件 | 回填 |
+| --- | --- | --- | --- | --- |
+| `gelu-accuracy`、`swiglu-accuracy` | 默认（both/full）或 accuracy | `mode=accuracy`、`dual_reference=true`、`check_tokens=0`、`profile_memory_peak=true` | 各 rank `accuracy.json`、`resources.json` | Q、M（`fused_and_accuracy_reference`） |
+| `gelu`、`swiglu` | 默认（both/full）或 perf | `mode=perf`；UBX A8W4、UBX EP32 A8W8、950POD A8W4 开 timer，MTE A8W8 关闭 | `profiling.json`、`resources.json` | P、C、M、H |
+| `paired` | 仅 950POD A8W4 | 同窗 A/B，`pairs=8`、`warmup=2` | `paired/paired.json` | P 的同窗中位数比、M（`gelu_and_swiglu`） |
+| `native-overlap` | UBX 全 EP；950POD A8W4 的 EP8/16 | `compare_ubx_native_overlap.py` 读两臂正式目录 | `native-overlap.json` | C 的首窗掩盖率、A/B E2E 比 |
+| `all-window-overlap` | 950POD | 需两臂逐窗打点，入口未齐备 | — | 全窗掩盖率（本轮均阻塞） |
+| `gelu-prefill` | 默认或 prefill | `mode=perf`、`compare_prefill_cascade=true` | `prefill_comparison.json` | P 的级联加速、M（`fused_and_prefill_cascade`） |
+| `<作业>-memory` | `--only memory` 或 `--phase memory` | `perf_scope=memory`、`profile_memory_peak=true`、`timer=false`，跳过计时与 profiler | `resources.json` 或 `paired.json` | M（整卡峰值、占用率、最小余量） |
+
+分阶段精度用于定位偏差：单臂加 `--accuracy-arm gelu|swiglu --accuracy-stage golden|megamoe|cascade`，三步共用一个 `--golden-dir`，产物落在 `<输出目录>/<stage>-<arm>/`。`golden` 只生成 CPU 参考、不采显存，`megamoe` 与 `cascade` 分别按融合和 NPU 级联采显存。正式 Q 仍以同一作业的双参考结果为准，命令示例见 [L01 单独生成 Golden 和验证精度](../experiments/megamoe/scripts/ubx_overlap_quickstart.md#l01-单独生成-golden-和验证精度)。
+
+### 验收门槛
+
+- **Q**：融合对 CPU Golden、融合对 Prefill 级联两项逐 rank 均需混合误差超过 0.01 的元素占比 ≤5%，最大混合误差 ≤0.1；整组结论取全 rank 的逻辑与，同时核对输出有限值和两路专家计数。
+- **P**：同窗 A/B E2E 比 ≤1（配对中位数或两臂正式轮均值比），且 A 总掩盖率 − B ≥ 0 pp；同时登记 kernel、同步 E2E 与全组吞吐。
+- **C**：Dispatch、Combine、总掩盖率与采样 rank。UBX EP16 取 0/4/8/12，EP32 另加 16/20/24/28；950POD 每机取 0/2/4/6；EP8 登记实际采样的偶数 rank 卡号。
+- **M**：整卡采样峰值 GiB、峰值占用率、对应 rank、有效卡数与全组最小余量，按臂和共驻范围分别回填。
+- **H**：读、写 GB/s 与有效采样覆盖，按臂独立归档。
+
+### 复现命令
+
+```bash
+MATRIX=experiments/megamoe/scripts/acceptance_cases.py
+RUN=experiments/megamoe/scripts/run_megamoe.py
+# UBX EP16（.84 单机）完整验收
+python3 "$MATRIX" list --machine ubx --ep-size 16 --case L01
+python3 "$MATRIX" generate --machine ubx --ep-size 16 --case L01 --phase full --output L01-ubx-ep16-full.json
+python3 "$RUN" --run-config L01-ubx-ep16-full.json --plan
+python3 "$RUN" --run-config L01-ubx-ep16-full.json
+```
+
+```bash
+# 950POD EP16（os1 启动，按 JSON 节点顺序拉起 os2）融合 A/B、配对与 Prefill
+python3 "$MATRIX" generate --machine 950pod --ep-size 16 --case L04 --phase perf --output L04-pod-ep16-perf.json
+python3 "$RUN" --run-config L04-pod-ep16-perf.json --plan
+python3 "$RUN" --run-config L04-pod-ep16-perf.json
+```
+
+`--phase` 可取 full、accuracy、perf、memory、prefill。省略 `output_dir` 时按 `benchmark-runs/<Case>-<平台>-ep<N>-<精度>-<阶段>-<时间戳>/` 归档，状态写入该目录的 `run-summary.json`：全部完成记为 `completed`；存在阻塞项但其余完成记为 `partial`，退出码为 3；失败阶段记为 `failed` 并停止后续作业。
+
+### 本轮状态
+
+| 范围 | 已有结果 | 待验收事项 |
+| --- | --- | --- |
+| UBX L01/L02 · EP8/16/32 | 无绑定到编号的实机报告 | 两臂 Q、融合 P、首窗对照、GELU Prefill、分臂 M 与 H |
+| 950POD L04 · EP8/16 | 无 | 同上，另含配对同窗 A/B 与显存共驻范围 |
+| 950POD L05 · EP8/16 | 无 | 同上；A8W8 无设备 timer，掩盖率留空并注明采集条件 |
+| 950POD L04 EP32 | A 臂融合 P、Torch 峰值与 HBM 观察；[历史同窗 A/B](#历史分支对照) | 两臂全量 Q、本轮同窗 A/B、GELU Prefill、分臂 M/H |
+| 950POD L05 EP32 | A 臂融合 P、Torch 峰值与 HBM 观察 | 两臂 Q、A 臂级联、B 臂阻塞记录；M/H 分臂复采 |
+| 两平台 EP4（4 个组合） | 无 | 保留为阻塞，每卡 200 专家超过原生上限 128 |
+
 ## EP32 大用例
 
 所有用例均为 BS39280、H4096、I1536、E800、K25、S0，balanced。UBX 与 950POD 各做 A8W4 和 A8W8。

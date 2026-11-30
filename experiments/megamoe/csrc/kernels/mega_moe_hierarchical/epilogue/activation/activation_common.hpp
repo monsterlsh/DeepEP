@@ -110,8 +110,39 @@ __simd_callee__ inline void WeightedGelu(AscendC::Reg::RegTensor<float>& output,
     ApplyGeluFactor<FuseTopkWeight>(output, input, factor, weight, mask);
 }
 
-template <typename InputType, bool FuseTopkWeight>
-__aicore__ inline void RunGELU(const GatedActivationTileContext<InputType>& context)
+/*
+ * 查表版 GELU：用 BF16 原始位图直接索引“输入 -> GELU 系数”。
+ *
+ * 页号取输入位图的高 9 位，页内偏移取低 7 位；表项由 host 用设备侧 BF16 转换与
+ * CANN Erf 校准生成，与 erf 路径逐位一致。省掉 Erf 子区间多项式后，AIV1 能更早
+ * 让出周期给 Dispatch/Combine，这是提高通信掩盖率的主要收益。
+ */
+template <typename InputType, bool FuseTopkWeight, bool UseTable>
+__simd_callee__ inline void WeightedGeluVector(AscendC::Reg::RegTensor<float>& output,
+                                               AscendC::Reg::RegTensor<float>& input,
+                                               AscendC::Reg::RegTensor<InputType>& raw,
+                                               AscendC::Reg::RegTensor<float>& weight, __ubuf__ uint32_t* table,
+                                               AscendC::Reg::MaskReg& mask)
+{
+    if constexpr (UseTable) {
+        // DIST_UNPACK_B16 把每个 BF16 放在 32 位通道的低半，可直接当位图使用。
+        auto& bits = reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(raw);
+        AscendC::Reg::RegTensor<uint32_t> page, base, lane, laneMask, pos;
+        AscendC::Reg::RegTensor<float> factor;
+        AscendC::Reg::Duplicate(laneMask, MTE_GELU_LUT_PAGE_SIZE - 1U, mask);
+        AscendC::Reg::ShiftRights(page, bits, int16_t{MTE_GELU_LUT_PAGE_SHIFT}, mask);
+        AscendC::Reg::And(lane, bits, laneMask, mask);
+        AscendC::Reg::Gather(base, table, page, mask);
+        AscendC::Reg::Add(pos, base, lane, mask);
+        AscendC::Reg::Gather(factor, reinterpret_cast<__ubuf__ float*>(table), pos, mask);
+        ApplyGeluFactor<FuseTopkWeight>(output, input, factor, weight, mask);
+    } else {
+        WeightedGelu<FuseTopkWeight>(output, input, weight, mask);
+    }
+}
+
+template <typename InputType, bool FuseTopkWeight, bool UseTable = false>
+__aicore__ inline void RunGELU(const GatedActivationTileContext<InputType>& context, __ubuf__ uint32_t* table = nullptr)
 {
     bfloat16_t zeroValue = 0;
     const uint16_t rowLoopCount = context.rowLoopCount;
@@ -144,7 +175,8 @@ __aicore__ inline void RunGELU(const GatedActivationTileContext<InputType>& cont
                 AscendC::Reg::DataCopy<InputType, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(inputStorageReg, context.gate,
                                                                                            inputOffset);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(inputReg, inputStorageReg, fullMask);
-                WeightedGelu<FuseTopkWeight>(outputReg, inputReg, weightReg, fullMask);
+                WeightedGeluVector<InputType, FuseTopkWeight, UseTable>(outputReg, inputReg, inputStorageReg,
+                                                                       weightReg, table, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputBf16Reg, outputReg, fullMask);
                 AscendC::Reg::AddrReg outputOffset = AscendC::Reg::CreateAddrReg<bfloat16_t>(
                     rowIndex, context.outputRowStrideElements, vectorIndex, VECTOR_LENGTH_FP32);
@@ -160,7 +192,8 @@ __aicore__ inline void RunGELU(const GatedActivationTileContext<InputType>& cont
                                                                                            context.gateTail,
                                                                                            tailInputOffset);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(inputReg, inputStorageReg, tailComputeMask);
-                WeightedGelu<FuseTopkWeight>(outputReg, inputReg, weightReg, tailComputeMask);
+                WeightedGeluVector<InputType, FuseTopkWeight, UseTable>(outputReg, inputReg, inputStorageReg,
+                                                                       weightReg, table, tailComputeMask);
                 AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputBf16Reg, outputReg, tailComputeMask);
                 AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
                     context.outputTail, outputBf16Reg, tailOutputOffset, tailStoreMask);

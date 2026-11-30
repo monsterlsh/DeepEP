@@ -218,3 +218,33 @@ PY
 ```
 
 如果没有生成报告，先看 `$OUT/golden-w4a8-node0.log`、`golden-w4a8-node1.log` 里的 Golden 阶段，再查看 `accuracy-w4a8-node0.log`、`accuracy-w4a8-node1.log` 里的 NPU 错误。自动启动时，主节点的 `$OUT` 下还有两台的 `launch-prepare-accuracy-*` 和 `launch-run-accuracy-*` 调度日志。
+
+## 排查 EP32 的 Hyper-RoCE QP 启用失败
+
+在 node84 的仓库根目录执行。默认对端为 node188，两端使用同一绝对路径的 `test` checkout。更新两端 `experiments/megamoe/scripts/ubx_roce_*.py` 后即可使用现有 L01 wheel。所有报告写在 node84，省略 `--out` 时会新建唯一目录。SSH 登录配置与运行 L01 时一致，可用 `--ssh-user` 和 `--ssh-port` 指定账号和端口。
+
+```bash
+D=experiments/megamoe/scripts/ubx_roce_doctor.py
+python3 "$D" collect --since '2026-11-30 11:24:30' --until '2026-11-30 11:26:30'
+```
+
+时间按两台宿主机各自的本地时间解释，需确认时钟对齐。默认查询当前启动周期的内核日志。用 `--log0 /实际路径/aclshmem.log`、`--log1 /实际路径/launch.log` 附加各自节点的应用日志，可重复传参。目录参数仅检查直接子文件。查看 `node0.json` 和 `node1.json` 的 `journal.events`、`logs`、`inventory`，按时间、设备、QPN 与实际 peer 核对。日志不可见或被截断时查看 `status` 和 `detail`。报告中同一时间窗出现 QP 命令错误和 SHMEM 错误时，仍需驱动证据确认有无遗留 QP。
+
+**两台各 16 卡空闲时复验。** 该探针按 L01 创建并销毁同规格的 `SymmBuffer`，覆盖 TCPStore 和 SHMEM 初始化。实际业务数据面和 kernel 性能需在原 L01 中验证。
+
+```bash
+source experiments/megamoe/scripts/ubx_env.sh
+"$PYTHON" "$D" verify
+```
+
+`summary.json` 中的 `init_passed` 表示 32 个 rank 均完成初始化和销毁。`before/probe.json` 给出失败阶段、rank、异常，`before/probe-node0.log` 和 `before/probe-node1.log` 可对照原始启动日志。只有 SSH/权限错误或报告缺失时，先处理对应原因。自定义端口或对端解释器时沿用原 L01 设置，分别传 `--master-port`、`--shmem-port`、`--peer-python`。
+
+**恢复仅适用于已排空的维护窗口。** 现场运维需提供可在 node84 同步完成、按 PCI BDF 操作的可执行程序。约定按参数顺序接收一个或多个 BDF，以退出码 0 表示恢复完成且设备已就绪。用下例中的实际程序路径和原始日志里的设备地址运行。调用使用当前账号权限，标准输出和错误写入 `recovery.log`。
+
+```bash
+"$PYTHON" "$D" recover --maintenance-drained \
+  --bdf 0001:05:00.0 --bdf 0001:35:00.0 \
+  --hook /实际路径/运维提供的RoCE恢复程序
+```
+
+脚本先重新运行探针。仅当 node0 本地 rank 的构造异常为 `aclshmemx_init_attr ... (status=-4)`、本轮内核启用失败逐行能确定唯一 BDF、失败设备集合与参数完全一致，且对端日志可核对并未出现同类错误时，才调用恢复程序。初测已通过时直接结束。证据不足时结果为 `recovery_skipped`。恢复程序成功返回后，脚本用相同配置再测，32 个 rank 均完成才记录 `init_recovered`。没有适配现场驱动的恢复程序时，将报告交给运维，维护后单独执行 `verify`。退出码 0 表示所选步骤完成，1 表示探针或恢复执行失败，2 表示取证不完整、条件不足或参数错误。

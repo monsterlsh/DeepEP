@@ -74,6 +74,24 @@ public:
 public:
     __aicore__ inline void Init(Params const& params);
     __aicore__ inline auto GetTopkWeightTensor();
+    // 只有 M128 非交织且预取 topk 权重的路由 epilogue 才能容纳查表区；
+    // 其余实例（拼接行、共享专家）保持 erf 路径，也不实例化查表模板。
+    static constexpr bool kGeluTableCapable =
+        TopkWeightsPrefetch && TileM == 128 && TileN == 256 && !IsInterleaved_;
+    // 把 host 校准好的 GELU 查表拷到 UB 固定区。AIV1 独占该区，AIV0 保持 nullptr 走 erf。
+    __aicore__ inline void LoadGeluTable(GM_ADDR src, uint16_t words)
+    {
+        if constexpr (g_coreType == AIV && kGeluTableCapable) {
+            if (src != nullptr && words > 0 && words <= MTE_GELU_LUT_WORD_CAPACITY) {
+                LocalTensor<uint32_t> table(TPosition::VECCALC, MTE_GELU_LUT_UB_BEGIN, MTE_GELU_LUT_WORD_CAPACITY);
+                GlobalTensor<uint32_t> gm;
+                gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(src));
+                DataCopy(table, gm, words);
+                SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+                geluTable_ = reinterpret_cast<__ubuf__ uint32_t*>(table.GetPhyAddr());
+            }
+        }
+    }
     // 计算并写回一个激活/量化 tile，不包含流水通知。
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord,
                                       uint16_t pingpongIdx = 0);
@@ -81,6 +99,7 @@ public:
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape);
 
 private:
+    __ubuf__ uint32_t* geluTable_ = nullptr;
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
 
     __aicore__ inline void RunMxQuantTile(const UbPointers& ubPointers, uint16_t validRowCount,
@@ -301,6 +320,13 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
 
     const ActMode actMode = static_cast<ActMode>(actMode_);
     if (actMode == ActMode::GELU) {
+        if constexpr (kGeluTableCapable) {
+            // 表已加载则查表，否则（AIV0 或 host 未启用）完全走原 erf 路径。
+            if (geluTable_ != nullptr) {
+                Activation::RunGELU<DataTypeIn, TopkWeightsPrefetch, true>(gatedActivationContext, geluTable_);
+                return;
+            }
+        }
         Activation::RunGELU<DataTypeIn, TopkWeightsPrefetch>(gatedActivationContext);
     } else {
         const Activation::SwiGluParams swiGluParams{clampLimit_};

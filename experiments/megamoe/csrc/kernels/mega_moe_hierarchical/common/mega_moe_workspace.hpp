@@ -20,6 +20,7 @@ constexpr int64_t SIZE_INT_32 = 4U;
 constexpr int64_t SIZE_BF_16 = 2U;
 
 struct WorkspaceInfo {
+    GM_ADDR geluLutPtr{nullptr};
     GM_ADDR dispatchRevDataPtr;
     GM_ADDR dispatchRevScalePtr;
     GM_ADDR dispatchRevWeightsPtr{nullptr};
@@ -72,8 +73,11 @@ private:
     HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const HierarchicalMegaMoeTilingData* tilingData, uint32_t serverNum)
     {
         workspaceSize = 0;
+        // GELU 查表占用 workspace 起始处，其余区域整体后移；未启用时偏移为 0。
+        geluLutPtr = tilingData->geluLutWords ? base : nullptr;
+        workspaceSize += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->geluLutWords) * SIZE_INT_32, ALIGN_512);
         const auto activationN = tilingData->hiddenDim / ActivationFactor(tilingData->actMode);
-        dispatchRevDataPtr = base;
+        dispatchRevDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
             SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;

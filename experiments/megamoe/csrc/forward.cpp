@@ -304,20 +304,6 @@ uint64_t Address(const torch::Tensor& tensor)
     return reinterpret_cast<uint64_t>(tensor.data_ptr());
 }
 
-std::vector<uint32_t> BuildGeluLookupTable(const torch::Tensor& example, uint32_t blocks)
-{
-    // Calibrate once per plan with the device's BF16 cast and CANN Erf, including nonfinite inputs.
-    constexpr int64_t keys = MegaMoeImpl::MTE_GELU_LUT_KEY_COUNT;
-    auto scratch = torch::empty({keys}, example.options().dtype(torch::kInt32));
-    const auto stream = c10_npu::getCurrentNPUStream();
-    megamoe_init_gelu_factors(stream.stream(), static_cast<uint8_t*>(scratch.data_ptr()), blocks);
-    ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(stream.stream()));
-    std::vector<uint32_t> factors(keys);
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(factors.data(), factors.size() * sizeof(uint32_t), scratch.data_ptr(),
-                                        scratch.nbytes(), ACL_MEMCPY_DEVICE_TO_HOST));
-    return PackGeluLookupTable(factors);
-}
-
 int64_t MteWorkspaceAllocationBytes(const MegaMoeTilingData& tiling, const PlatformInfo& platform)
 {
     const MegaMoeImpl::WorkspaceInfo layout(nullptr, &tiling);
@@ -349,6 +335,21 @@ int64_t ValidateTimer(const torch::Tensor& timer, bool urma)
 }
 
 }  // namespace
+
+// MTE 与 MTE+RoCE 两条路径共用同一份 GELU 查表校准结果。
+std::vector<uint32_t> BuildGeluLookupTable(const torch::Tensor& example, uint32_t blocks)
+{
+    // Calibrate once per plan with the device's BF16 cast and CANN Erf, including nonfinite inputs.
+    constexpr int64_t keys = MegaMoeImpl::MTE_GELU_LUT_KEY_COUNT;
+    auto scratch = torch::empty({keys}, example.options().dtype(torch::kInt32));
+    const auto stream = c10_npu::getCurrentNPUStream();
+    megamoe_init_gelu_factors(stream.stream(), static_cast<uint8_t*>(scratch.data_ptr()), blocks);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(stream.stream()));
+    std::vector<uint32_t> factors(keys);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(factors.data(), factors.size() * sizeof(uint32_t), scratch.data_ptr(),
+                                        scratch.nbytes(), ACL_MEMCPY_DEVICE_TO_HOST));
+    return PackGeluLookupTable(factors);
+}
 
 struct UrmaWorkspace {
     MegaMoeUrma::Arguments args_{};

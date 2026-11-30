@@ -99,6 +99,18 @@ inline constexpr uint32_t ActivationFactor(uint8_t actMode)
 constexpr uint32_t GMM1_FUSED_TILE_N = L1_TILE_N / ACTIVATION_N_HALF;
 // W4A8 的 host wave 预算和 device Dispatch 共用同一实际每卡 BS 边界。
 constexpr uint32_t W4A8_SMALL_BATCH_MAX_TOKENS = 256U;
+
+// GELU 提前加权的查表区：AIV1 的 M128 激活 epilogue 用 32KB 表替代 erf。
+// 起始地址与 MTE 路径保持一致，紧跟 epilogue 静态 UB（132KB）之后；
+// 动态阶段（Dispatch/SendMask/Unpermute）预算由 host 限制在该地址以下。
+constexpr uint32_t MTE_GELU_LUT_UB_BEGIN = 136U * 1024U;
+constexpr uint32_t MTE_GELU_LUT_WORD_CAPACITY = 8192U;
+constexpr uint32_t MTE_GELU_LUT_KEY_COUNT = 1U << 16U;
+constexpr uint32_t MTE_GELU_LUT_PAGE_SHIFT = 7U;
+constexpr uint32_t MTE_GELU_LUT_PAGE_SIZE = 1U << MTE_GELU_LUT_PAGE_SHIFT;
+// 与 stage/mega_moe_gmm2_combine.hpp 的 WAVE_COMBINE_UB_LIMIT 对齐：
+// 查表区不得越过 Combine/GMM2 就绪区占用的高地址段。
+static_assert(MTE_GELU_LUT_UB_BEGIN + MTE_GELU_LUT_WORD_CAPACITY * sizeof(uint32_t) <= 184U * 1024U);
 }  // namespace HierarchicalMegaMoeImpl
 
 #endif  // MEGA_MOE_CONSTANTS_H

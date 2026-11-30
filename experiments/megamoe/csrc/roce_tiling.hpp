@@ -271,6 +271,24 @@ inline void SetWaveSize(HierarchicalMegaMoeTilingData& t)
     }
 }
 
+// GELU 提前加权的查表只在 M128 非交织 epilogue 上生效：要求预取 topk 权重、无共享专家、
+// A8W4、无通信量化，并且 Combine 行环不越过查表区。不满足时保持 erf 路径。
+inline bool HierarchicalGeluLutEligible(const HierarchicalMegaMoeTilingData& t)
+{
+    using namespace HierarchicalMegaMoeImpl;
+    if (!IsGelu(t) || t.topkWeightsPrefetch != 1 || t.sharedExpertNum != 0) return false;
+    if (t.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W4 || t.combineQuantMode != COMBINE_NO_QUANT) return false;
+    // 与 kernels/mega_moe_hierarchical/stage/mega_moe_gmm2_combine.hpp 的
+    // WAVE_COMBINE_UB_BASE / WAVE_COMBINE_MAX_ROW_BUFFER_COUNT 保持同一布局；
+    // RoCE 的 gateway 行按 512B 包对齐，行距比 h*2 更大，两者取大值。
+    constexpr uint32_t combineUbBase = 64U * 1024U;
+    constexpr uint32_t combineRowBufferCount = 6U;
+    const uint32_t packedRowBytes = static_cast<uint32_t>(CalcGatewayCombinePacketRowBytes(t.h));
+    const uint32_t plainRowBytes = static_cast<uint32_t>(AlignUp(t.h * 2U, uint32_t{32}));
+    const uint32_t rowBytes = std::max(packedRowBytes, plainRowBytes);
+    return combineUbBase + combineRowBufferCount * rowBytes <= MTE_GELU_LUT_UB_BEGIN;
+}
+
 inline HierarchicalMegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t intermediate, int64_t topk,
                                               int64_t local_experts, int64_t world, int64_t capacity,
                                               int64_t shared_experts, const PlatformInfo& p,
@@ -323,9 +341,17 @@ inline HierarchicalMegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t i
     t.activationBeta = 1.0F;
     SetWaveSize(t);
     t.isPerExpertWeightTensor = false;
-    t.dispatchBufferConfig = DispatchConfig(t, stage_ub);
-    SetSendMaskConfigs(t, stage_ub);
-    SetUnpermuteConfigs(t, stage_ub);
+    // 启用 GELU 查表时，动态阶段的 UB 预算整体收到查表区起点以下：
+    // Dispatch/SendMask/Unpermute 的环缓冲区都不会占用 136KB 起的 32KB 表区，
+    // 表本身由 AIV1 在阶段入口一次性加载并常驻。
+    uint32_t stageBudgetUb = stage_ub;
+    if (HierarchicalGeluLutEligible(t)) {
+        stageBudgetUb = std::min(stage_ub, HierarchicalMegaMoeImpl::MTE_GELU_LUT_UB_BEGIN);
+        t.geluLutWords = static_cast<uint16_t>(HierarchicalMegaMoeImpl::MTE_GELU_LUT_WORD_CAPACITY);
+    }
+    t.dispatchBufferConfig = DispatchConfig(t, stageBudgetUb);
+    SetSendMaskConfigs(t, stageBudgetUb);
+    SetUnpermuteConfigs(t, stageBudgetUb);
     return t;
 }
 

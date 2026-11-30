@@ -88,7 +88,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_hierarchical_ker
     uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
     const uint8_t* tiling_host, uint64_t ffts_addr)
 {
-    static_assert(sizeof(HierarchicalMegaMoeTilingData) == 368, "Hierarchical MegaMoE tiling ABI changed");
+    static_assert(sizeof(HierarchicalMegaMoeTilingData) == 376, "Hierarchical MegaMoE tiling ABI changed");
     const auto& tiling = *reinterpret_cast<const HierarchicalMegaMoeTilingData*>(tiling_host);
     using namespace HierarchicalMegaMoeImpl;
     const KernelArguments args{context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1,

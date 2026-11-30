@@ -490,6 +490,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     DispatchBuffInit();
     PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_,
                                           timer_.Enabled() ? &timer_ : nullptr);
+    // GELU 提前加权：AIV1 的门控激活 epilogue 先把查表盘搬到 UB 固定区，
+    // 之后整个阶段都用查表替代 erf；AIV0 不做门控激活，保持 nullptr 走原路径。
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch && !FuseGateUp) {
+        if (GetSubBlockIdx() == 1U) {
+            epilogueOp_.LoadGeluTable(params_.workspaceInfo.geluLutPtr, params_.tilingData->geluLutWords);
+        }
+    }
     if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
         if (GetSubBlockIdx() == 1U) {
             ProcessAiv1PriorityStages(gmm1TileReadySequence);

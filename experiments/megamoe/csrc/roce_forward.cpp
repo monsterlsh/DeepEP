@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include <acl/acl.h>
 #include "shmem.h"
@@ -15,6 +16,11 @@
 
 #include "check.hpp"
 #include "kernels/mega_moe_hierarchical/mc2_common/mc2_moe_context.hpp"
+
+namespace deepep::megamoe {
+// 由 forward.cpp 提供：用设备侧 BF16 转换与 CANN Erf 校准全部 65536 个键的 GELU 系数。
+std::vector<uint32_t> BuildGeluLookupTable(const torch::Tensor& example, uint32_t blocks);
+}  // namespace deepep::megamoe
 
 namespace deepep::megamoe::roce {
 
@@ -41,8 +47,16 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetDevice(&device));
     TORCH_CHECK(example.device().index() == device, "MTE+RoCE plan input must be on the current NPU");
     TORCH_CHECK(aclshmem_n_pes() == world, "MTE+RoCE plan must match the initialized SHMEM world size");
-    static_assert(sizeof(HierarchicalMegaMoeTilingData) == 368, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(HierarchicalMegaMoeTilingData) == 376, "MegaMoE tiling ABI changed");
     workspace_ = torch::empty({WorkspaceBytes(tiling_, platform_)}, example.options().dtype(torch::kUInt8));
+    // GELU 查表常驻 workspace 起始处，一次 Plan 只校准并搬运一次。
+    if (tiling_.geluLutWords > 0) {
+        const auto factors = BuildGeluLookupTable(example, platform_.aic);
+        TORCH_CHECK(factors.size() == tiling_.geluLutWords, "GELU lookup table size mismatch");
+        const size_t lutBytes = factors.size() * sizeof(uint32_t);
+        ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(workspace_.data_ptr(), lutBytes, factors.data(), lutBytes,
+                                            ACL_MEMCPY_HOST_TO_DEVICE));
+    }
     context_ = torch::empty({static_cast<int64_t>(sizeof(HierarchicalMc2Aclnn::Mc2MoeContext))}, workspace_.options());
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。

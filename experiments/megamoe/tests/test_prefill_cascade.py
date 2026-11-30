@@ -30,11 +30,11 @@ def test_prefill_routes_payload_and_weight_through_uneven_two_rank_splits(monkey
         return all_to_all_single
 
     def init_routing(data, ids, *, expert_num, **_):
-        # The CANN row map uses token + slot * BS, even though IDs are [BS, K].
-        indices = ids.T.flatten().argsort(stable=True)
+        # CANN's gather row map flattens [BS, K] row-major: source = token * K + slot.
+        indices = ids.flatten().argsort(stable=True)
         order = indices.argsort().to(torch.int32)
         counts = ids.flatten().bincount(minlength=expert_num)
-        return data.index_select(0, indices.remainder(ids.shape[0])), order, counts, None
+        return data.index_select(0, indices.div(ids.shape[1], rounding_mode="floor")), order, counts, None
 
     def re_routing(data, counts):
         expert_ids = torch.arange(counts.shape[1]).repeat(counts.shape[0])
@@ -44,7 +44,7 @@ def test_prefill_routes_payload_and_weight_through_uneven_two_rank_splits(monkey
 
     def finalize(data, *, scales, expanded_src_to_dst_row, **_):
         expanded = data.index_select(0, expanded_src_to_dst_row.long())
-        expanded = expanded.reshape(scales.shape[1], scales.shape[0], data.shape[1]).transpose(0, 1)
+        expanded = expanded.reshape(scales.shape[0], scales.shape[1], data.shape[1])
         return (expanded * scales[:, :, None]).sum(dim=1)
 
     def run_rank(rank, data, scale, ids, weights):

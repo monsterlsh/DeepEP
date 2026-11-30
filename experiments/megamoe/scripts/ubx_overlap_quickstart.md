@@ -82,15 +82,19 @@ PY
 - **EP32 MTE+RoCE** 中，Dispatch 取本地搬运阶段。异步 Combine 取 `AIV_COMBINE_ASYNC` 的行生命周期（Lifetime），从准备发送到本核观测该行 DMA 完成。RDMA 提交、网关归约和远端收到数据有独立打点。用该百分比检查本地 Combine 与 GMM 的重叠，用完整 forward 的 E2E 检查双机全程收益。各采样 rank 的 `bs_39280/roce_timer.bin` 和 `roce_trace.json` 可进一步定位。
 - `case.timer_token_range_half_open` 是两臂实际比较的 token 范围。若 W256，完整 forward 有 153 个满窗和 112-token 尾窗，首窗为 `[0,256)`。要在 UBX 得到全窗掩盖率，需要逐窗保存设备打点，再按下文公式汇总。两次作业固定同一组机器和物理卡。只保存逻辑 rank 的 wheel 会在报告中显示 `physical_mapping=unverified`。
 
-若 EP32 使用独立盘，先在主节点执行以下命令，把第二台的 `rank_16` 至 `rank_31` 收到第一台对应臂的 `$PERF_DIR/`，再运行上面的汇总命令。两台输出路径字符串应相同。
+### 两台节点使用独立盘时汇总 L01 或 L02
+
+在 node84 的仓库根目录运行下面的命令，`OUT` 填**已经跑完两臂融合性能**的那次输出目录。该目录应直接包含 `gelu/` 和 `swiglu/`。两台均需可用的 rsync，node84 需可免交互 SSH 到 node188。本机使用能导入 MegaMoE timer 模块的 Python。
 
 ```bash
-for arm in gelu swiglu; do
-    dir="$OUT/$arm/$PERF_DIR"
-    rsync -a --include='rank_1[6-9]/***' --include='rank_2[0-9]/***' \
-        --include='rank_3[01]/***' --exclude='*' "90.90.93.188:$dir/" "$dir/"
-done
+source experiments/megamoe/scripts/ubx_env.sh
+OUT=/实际路径/benchmark-runs/L02-ubx-ep32-a8w8-perf-本次时间戳
+"$PYTHON" -I experiments/megamoe/scripts/collect_ubx_overlap.py "$OUT"
 ```
+
+默认从 `90.90.93.188` 的同名绝对路径读取数据。若远端目录不同，追加 `--peer-run-dir /node188上的实际路径/本次运行目录`。可用 `--peer 用户@节点` 和 `--ssh-port 端口` 指定 SSH 登录参数。
+
+脚本识别 L01 的 `perf-w4a8` 或 L02 的 `perf-w8a8`，合并本机 rank 0–15 和远端 rank 16–31 的 manifest、性能记录和计时文件。临时数据放在本次运行目录下，汇总结束后清理。原生比较器核对每臂的 32 份 manifest、run ID、构建、采样 rank、同窗及计时数据。成功后在终端打印 Dispatch、Combine、Total 的 GELU、SwiGLU 掩盖率与百分点差，并生成 `$OUT/native-overlap.json`。其中 `gelu_minus_swiglu_pp.Total >= 0` 表示首窗本地总掩盖率达到不下降目标。此前的 `run-summary.json` 仍记录原任务的执行状态。
 
 ## L01 单独生成 Golden 和验证精度
 

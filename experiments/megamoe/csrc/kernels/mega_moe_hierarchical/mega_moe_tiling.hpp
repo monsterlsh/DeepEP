@@ -237,5 +237,8 @@ struct HierarchicalMegaMoeTilingData {
     // and of the original 7-bit route/count epoch. Never wrap in a live buffer.
     uint32_t hierarchicalSequence;
     HierarchicalMegaMoeArenaOffsets arena;
+    // GELU 查表字数（0 表示不启用）。表数据位于 workspace 起始处，
+    // 由 WorkspaceInfo::geluLutPtr 暴露给 kernel。
+    uint16_t geluLutWords;
 };
 #endif

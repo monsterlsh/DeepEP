@@ -42,6 +42,9 @@ void CheckCase(const char* mma, const char* activation, int topk, int bs, int ti
     const uint32_t early_status_slots = ((bs + 7U) / 8U) * (intermediate / tile_n);
     assert(tiling.mGroupsPerWave != 0 && tiling.maxTilesPerExpert == (early ? early_status_slots : 0U));
     assert(tiling.roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES == platform.ub);
+    // 只有 GELU 提前加权 + A8W4 + 无共享专家才启用查表，其余保持 erf 路径。
+    const bool gelu_lut = gelu && early && mode == GROUPED_MATMUL_MODE_A8W4;
+    assert(tiling.geluLutWords == (gelu_lut ? MTE_GELU_LUT_WORD_CAPACITY : 0U));
 
     const uint32_t expected_record = hidden + hidden / 32U + (early ? 128U : 0U);
     const uint32_t packets = (expected_record + 479U) / 480U;
@@ -85,7 +88,7 @@ void CheckCase(const char* mma, const char* activation, int topk, int bs, int ti
 
 int main()
 {
-    static_assert(sizeof(HierarchicalMegaMoeTilingData) == 368);
+    static_assert(sizeof(HierarchicalMegaMoeTilingData) == 376);
     for (const auto* mma : {"fp8xfp4", "fp8xfp8"}) {
         for (const auto* activation : {"gelu", "swiglu"}) {
             for (int timing : {0, 1}) {

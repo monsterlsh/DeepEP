@@ -77,16 +77,17 @@ class PrefillCascade(CascadeReference):
             (owner_counts.sum(dim=1), counts.reshape(self.world, self.local_experts).sum(dim=1))
         ).cpu().tolist()
 
-        # InitRouting and FinalizeRouting index source slots as token + slot * BS.
+        # The gather row map flattens [BS, topk] row-major: source = token * topk + slot.
         source_order = row_idx.reshape(-1).float().argsort()
-        source_scales = self._select_codes(scale, source_order.remainder(data.shape[0]))
+        source_tokens = source_order.div(ids.shape[1], rounding_mode="floor")
+        source_scales = self._select_codes(scale, source_tokens)
         owner_data = self._exchange(expanded.view(data.dtype), send_sizes, recv_sizes)
         del expanded
         owner_scales = self._exchange(source_scales, send_sizes, recv_sizes)
         del source_scales
         owner_weights = None
         if self.topk_weights_type:
-            source_weights = weights.T.reshape(-1).index_select(0, source_order)
+            source_weights = weights.reshape(-1).index_select(0, source_order)
             owner_weights = self._exchange(source_weights, send_sizes, recv_sizes)
 
         if owner_data.shape[0] == 0:
