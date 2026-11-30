@@ -11,21 +11,35 @@ _E8M0 = 293
 def validate_decode_case(config):
     model = config["model"]
     activation = model.get("activation", "swiglu")
+    route_mode = model.get("topk_weights_type", int(activation == "gelu"))
     if (
         activation not in ("swiglu", "gelu")
-        or model.get("topk_weights_type", int(activation == "gelu")) != 0
+        or type(route_mode) is not int
+        or route_mode not in (0, 1)
         or model.get("activation_clamp") is not None
         or model["num_shared_experts"] != 0
     ):
-        raise ValueError("Decode comparison requires unclamped SwiGLU or GELU, Finalize weights and zero shared experts")
+        raise ValueError(
+            "Decode comparison requires unclamped SwiGLU or GELU, route weights 0/1 and zero shared experts"
+        )
     mma_type = model.get("mma_type", "fp8xfp4")
     if mma_type not in ("fp8xfp4", "fp8xfp8"):
         raise ValueError("Decode comparison supports A8W4 and A8W8")
-    if activation == "gelu" and mma_type != "fp8xfp8":
-        raise ValueError("Fused GELU Decode requires A8W8 with matching MX operands")
     # Match moe_test --stage auto so a regression run stays on the Decode workload.
     if max(config["bs_values"]) > 512 or model["num_topk"] > 16 or model["num_experts"] > 1024:
         raise ValueError("Decode comparison requires per-rank BS <= 512, TopK <= 16 and experts <= 1024")
+
+
+def uses_fused_gmm1(model):
+    """Whether Decode can use one fused GMM1+activation+quant kernel.
+
+    Fused kernels take no route weights. The GELU fusion also needs both MX
+    operands in FP8, so A8W4 GELU falls back to separate GMM1, activation
+    quant and GMM2.
+    """
+    activation = model.get("activation", "swiglu")
+    route_mode = model.get("topk_weights_type", int(activation == "gelu"))
+    return route_mode == 0 and (activation != "gelu" or model.get("mma_type", "fp8xfp4") == "fp8xfp8")
 
 
 def load_fused_gelu_op():
@@ -60,7 +74,16 @@ class DecodeCascade(CascadeReference):
         )
         self.gmm1, self.gmm1_options = self._prepare_gmm1()
 
+    def _fused_gmm1_available(self):
+        return uses_fused_gmm1(dict(
+            activation=self.activation,
+            topk_weights_type=self.topk_weights_type,
+            mma_type=self.mma_type,
+        ))
+
     def _prepare_gmm1(self):
+        if not self._fused_gmm1_available():
+            return None, None
         weight, scale = self.weights[0]
         if self.activation == "gelu":
             weight = weight.view(self.torch.uint8).contiguous().view(self.fp8)
@@ -119,19 +142,33 @@ class DecodeCascade(CascadeReference):
             y_dtype=_FP8_E4M3,
             **self.communication,
         )
-        intermediate, intermediate_scale = self.gmm1(
-            x=expanded,
-            x_scale=expanded_scale.reshape(expanded.shape[0], self.hidden // 64, 2),
-            group_list=counts,
-            **self.gmm1_options,
-        )
-        output = self._gmm(intermediate, intermediate_scale, counts, self.weights[1])
+        expanded_scale = expanded_scale.reshape(expanded.shape[0], self.hidden // 64, 2)
+        if self.gmm1 is not None:
+            intermediate, intermediate_scale = self.gmm1(
+                x=expanded,
+                x_scale=expanded_scale,
+                group_list=counts,
+                **self.gmm1_options,
+            )
+            output = self._gmm(intermediate, intermediate_scale, counts, self.weights[1])
+        else:
+            route_weights = (
+                self._expanded_route_weights(
+                    ids, weights.to(self.torch.float32), counts, expanded.shape[0]
+                )
+                if self.topk_weights_type else None
+            )
+            first = self._gmm(expanded, expanded_scale, counts, self.weights[0])
+            activated, activated_scale = self._activation_quantize(first, route_weights)
+            output = self._gmm(activated, activated_scale, counts, self.weights[1])
+        # Early weighting already applied inside the FFN, so Combine adds units.
+        combine_scales = self.torch.ones_like(weights) if self.topk_weights_type else weights
         combined = npu.npu_moe_distribute_combine_v2(
             expand_x=output,
             expert_ids=ids,
             assist_info_for_combine=assist,
             ep_send_counts=ep_counts,
-            expert_scales=weights,
+            expert_scales=combine_scales,
             shared_expert_x=None,
             x_active_mask=None,
             tp_send_counts=tp_counts,

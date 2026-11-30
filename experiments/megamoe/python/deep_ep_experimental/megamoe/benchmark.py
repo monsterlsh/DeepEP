@@ -423,14 +423,21 @@ def _run(args, config, group, monitors):
         import torch_npu
 
         required_ops = ["npu_dynamic_mx_quant", "npu_grouped_matmul"]
+        decode_fused = False
         if operator_kind == "decode":
+            from .decode_cascade import uses_fused_gmm1
+
+            decode_fused = uses_fused_gmm1(model)
             required_ops += ["npu_moe_distribute_dispatch_v2", "npu_moe_distribute_combine_v2"]
-            required_ops.append("npu_format_cast" if decode_gelu else "npu_grouped_matmul_swiglu_quant_v2")
+            if not decode_fused:
+                required_ops.append("npu_moe_init_routing_v2")
+            else:
+                required_ops.append("npu_format_cast" if decode_gelu else "npu_grouped_matmul_swiglu_quant_v2")
         else:
             required_ops += ["npu_moe_init_routing_v2", "npu_moe_re_routing", "npu_moe_finalize_routing"]
         missing = [name for name in required_ops if not callable(getattr(torch_npu, name, None))]
         collective_check(group, "cascade operators", f"Missing torch_npu operators: {', '.join(missing)}" if missing else None)
-        if decode_gelu:
+        if decode_gelu and decode_fused:
             from .decode_cascade import load_fused_gelu_op
 
             error = None
@@ -569,9 +576,12 @@ def _run(args, config, group, monitors):
         if perf_scope == "all":
             manifest["kernel_duration_scope"] = "all_forward_device_tasks"
     if compare_decode:
+        from .decode_cascade import uses_fused_gmm1
+
         manifest["decode_gmm1_operator"] = (
-            "cann_ops_transformer.ops.grouped_matmul_activation_quant"
-            if decode_gelu else "torch_npu.npu_grouped_matmul_swiglu_quant_v2"
+            "unfused torch_npu.npu_grouped_matmul" if not uses_fused_gmm1(model) else
+            "cann_ops_transformer.ops.grouped_matmul_activation_quant" if decode_gelu else
+            "torch_npu.npu_grouped_matmul_swiglu_quant_v2"
         )
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -798,7 +808,9 @@ def _run(args, config, group, monitors):
                 comparison["decode_cascade"]["gmm1_operator"] = manifest["decode_gmm1_operator"]
             if decode_gelu:
                 comparison["fused"]["gelu_variant"] = "erf"
-                comparison["decode_cascade"]["gelu_variant"] = "tanh"
+                comparison["decode_cascade"]["gelu_variant"] = (
+                    "tanh" if perf_cascade.gmm1 is not None else "erf"
+                )
             if compare_prefill:
                 from .prefill_cascade import FFN_ROW_TILE, PREFILL_TOKEN_WINDOW
 

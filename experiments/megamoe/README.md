@@ -80,14 +80,16 @@ URMA 的 `compare` 支持 EP16/EP32 的 A8W4、A8W8。A 为 GELU 提前加权，
 
 ### 融合 MegaMoE 与 Decode 小算子性能回归
 
-`perf` 下开启 `--compare-decode-cascade`，同一作业用同一份输入、路由和原始权重跑融合与级联。两种级联都从 Dispatch V2 开始，融合 GMM1、激活和 MX 量化，再运行 GMM2 和 Combine V2。按 `config.model.activation` 选择融合算子：
+`perf` 下开启 `--compare-decode-cascade`，同一作业用同一份输入、路由和原始权重跑融合与级联。两种级联都从 Dispatch V2 开始，再运行 GMM2 和 Combine V2。按 `config.model.activation` 和 `topk_weights_type` 选择 GMM1：
 
-| 激活 | GMM1 融合算子 | 精度 |
-| --- | --- | --- |
-| `swiglu` | `torch_npu.npu_grouped_matmul_swiglu_quant_v2`，沿用 `moe_test` Decode 路径 | A8W4、A8W8 |
-| `gelu` | `cann_ops_transformer.ops.grouped_matmul_activation_quant`，使用 NZ 格式的 GMM1 权重 | A8W8 |
+| 激活 | 加权 | GMM1 路径 | 精度 |
+| --- | --- | --- | --- |
+| `swiglu` | `0` | `torch_npu.npu_grouped_matmul_swiglu_quant_v2`，沿用 `moe_test` Decode 路径 | A8W4、A8W8 |
+| `swiglu` | `1` | 非融合 `npu_grouped_matmul` → SwiGLU 量化（含路由权重）→ GMM2 | A8W4、A8W8 |
+| `gelu` | `0` | A8W8 用 `cann_ops_transformer.ops.grouped_matmul_activation_quant`（NZ 权重）；A8W4 用非融合 GMM1 → GELU 量化 → GMM2 | A8W4、A8W8 |
+| `gelu` | `1` | 非融合 GMM1 → GELU 量化（含路由权重）→ GMM2 | A8W4、A8W8 |
 
-两种路径都在 Combine 应用路由权重。运行需要包含本功能的 MegaMoE wheel、支持对应算子的 `torch_npu` / CANN，以及可用的 HCCL EP 组。GELU 还需要提供上述 Torch 接口的 CANN `ops-transformer`。 [CANN 融合算子说明](https://github.com/hicann/ops-transformer/blob/master/gmm/grouped_matmul_activation_quant/docs/torchapi_grouped_matmul_activation_quant.md)
+融合核不接受逐行路由权重，因此 `topk_weights_type=1` 时两侧都走非融合 GMM1，在激活量化前乘权重，Combine 改用单位权重。提前加权模式下 GELU 用 erf 实现。运行需要包含本功能的 MegaMoE wheel、支持对应算子的 `torch_npu` / CANN，以及可用的 HCCL EP 组。GELU 还需要提供上述 Torch 接口的 CANN `ops-transformer`。 [CANN 融合算子说明](https://github.com/hicann/ops-transformer/blob/master/gmm/grouped_matmul_activation_quant/docs/torchapi_grouped_matmul_activation_quant.md)
 
 在 UBX 复制 [EP16](scripts/configs/ubx_ep16_target.json) 或 [EP32](scripts/configs/ubx_ep32_target.json) 运行 JSON，设置 `mode=perf`、`precision=a8w4`、`timer=false` 和新的 `output_dir`。将内嵌 `config` 替换为 [Decode 模型 JSON](python/deep_ep_experimental/megamoe/configs/ep32_roce_decode.json) 的内容。该模型为 **H3584、I1280、E384、K8**，可将 `config.bs_values` 设为 `[96]`。
 
