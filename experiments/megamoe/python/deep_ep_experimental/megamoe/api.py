@@ -9,6 +9,7 @@ from functools import lru_cache
 import importlib
 import threading
 from typing import TYPE_CHECKING
+import weakref
 
 from deep_ep._runtime import Runtime, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
@@ -31,7 +32,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 5:
+    if getattr(extension, "api_protocol", None) != 7:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -123,10 +124,10 @@ class SymmBuffer:
             if hidden % (256 if bf16 else 64) or intermediate_hidden % (256 if bf16 else 128):
                 divisors = (256, 256) if bf16 else (64, 128)
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
+                raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if mma_type not in {"fp8xfp4", "fp4xfp4"} and num_shared_experts:
+                raise ValueError("Shared experts currently require W4 weights (fp8xfp4/fp4xfp4)")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
             if (
@@ -169,6 +170,8 @@ class SymmBuffer:
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
+        if not bf16 and mma_type == "fp4xfp4" and not getattr(ext, "a4w4_enabled", False):
+            raise RuntimeError("Install a wheel built with A4W4 support before selecting fp4xfp4")
         if bf16:
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -191,6 +194,7 @@ class SymmBuffer:
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
+        self._converted_weights = {}
         self.group, self.num_experts = group, num_experts
         self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
@@ -221,11 +225,14 @@ class SymmBuffer:
             self._runtime.ensure_alive()
         if self.x is not None:
             return self
-        self.x = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden),
-            dtype=torch.bfloat16 if self.mma_type == "bf16xbf16" else torch.float8_e4m3fn,
-            device=self._device,
-        )
+        if self.mma_type == "bf16xbf16":
+            input_dtype, input_width = torch.bfloat16, self.hidden
+        elif self.mma_type == "fp4xfp4":
+            # 预量化 FP4 输入按 2 元素/字节打包，行宽为 H/2。
+            input_dtype, input_width = torch.uint8, self.hidden // 2
+        else:
+            input_dtype, input_width = torch.float8_e4m3fn, self.hidden
+        self.x = torch.empty((self.num_max_tokens_per_rank, input_width), dtype=input_dtype, device=self._device)
         self.x_sf = (
             None
             if self.mma_type == "bf16xbf16"
@@ -261,6 +268,7 @@ class SymmBuffer:
             self.group.size(),
             self.num_max_tokens_per_rank,
             self.mma_type == "fp8xfp4",
+            self.mma_type == "fp4xfp4",
             self.num_shared_experts,
             self.ranks_per_node,
             ext.ffts_config(),
@@ -304,7 +312,7 @@ class SymmBuffer:
 
     @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        return bool(_extension().timer_enabled and self.mma_type in {"fp8xfp4", "fp4xfp4"})
 
     def allocate_timer(self) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
@@ -312,7 +320,7 @@ class SymmBuffer:
 
         self._runtime.ensure_alive()
         if not self.timer_enabled:
-            raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
+            raise RuntimeError("W4 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         return torch.zeros(_extension().timer_numel, dtype=torch.int64, device=self._device)
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
@@ -350,8 +358,13 @@ class SymmBuffer:
                 if tensor.device != self._device or tensor.dtype != dtype or tuple(tensor.shape) != shape:
                     raise ValueError(f"{name} must retain its buffer dtype/device/shape")
             if x is None:
+                input_dtype, input_width = (
+                    (torch.uint8, self.hidden // 2)
+                    if self.mma_type == "fp4xfp4"
+                    else (torch.float8_e4m3fn, self.hidden)
+                )
                 for name, tensor, dtype, shape in (
-                    ("x", self.x, torch.float8_e4m3fn, (self.num_max_tokens_per_rank, self.hidden)),
+                    ("x", self.x, input_dtype, (self.num_max_tokens_per_rank, input_width)),
                     ("x_sf", self.x_sf, torch.float8_e8m0fnu, (self.num_max_tokens_per_rank, self.hidden // 32)),
                 ):
                     if (
@@ -382,6 +395,7 @@ class SymmBuffer:
         with self._lock:
             self._runtime.close()
             self._plan = self._plan_bs = self._plan_key = None
+            self._converted_weights.clear()
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -414,23 +428,73 @@ class _RoutedWeightPair(tuple):
         return tuple(self) if fused else self._planar
 
 
+class _NativeFp4WeightPair(tuple):
+    """Planar weight prepared as ordinary uint8 NZ, with 64 FP4 values per C0."""
+
+    __slots__ = ()
+
+
+def _cast_native_fp4_nz(packed):
+    import torch_npu
+
+    native = torch_npu.npu_format_cast(packed, 29)
+    if torch_npu.get_npu_format(native) != 29:
+        raise ValueError("Native A4W4 requires ordinary uint8 NZ format 29")
+    return native
+
+
+def _native_fp4_weight(weight, pair, slot, buffer):
+    """Resolve older W4A8-prepared weights on the buffer's serialized execution stream."""
+    if weight is None or isinstance(pair, _NativeFp4WeightPair):
+        buffer._converted_weights.pop(slot, None)
+        return weight
+    import torch_npu
+
+    try:
+        version = weight._version
+    except RuntimeError:
+        version = None  # Inference tensors do not track in-place changes.
+    cached = buffer._converted_weights.get(slot)
+    if version is not None and cached is not None and cached[0]() is weight and cached[1] == version:
+        return cached[2]
+    buffer._converted_weights.pop(slot, None)
+    del cached
+    # Some CANN versions report 29 for both layouts. Decode using the tensor's
+    # actual format descriptor, then build native NZ from the logical packed bytes.
+    packed = torch_npu.npu_format_cast(weight, 2)
+    weight.record_stream(buffer._runtime.stream)
+    native = _cast_native_fp4_nz(packed)
+    if version is not None:
+        buffer._converted_weights[slot] = (weakref.ref(weight), version, native)
+    return native
+
+
 def transform_weights_for_mega_moe(
-    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu", *, shared: bool = False
+    l1_weights: WeightPair,
+    l2_weights: WeightPair,
+    activation: str = "swiglu",
+    *,
+    shared: bool = False,
+    mma_type: str = "fp8xfp4",
 ) -> tuple[WeightPair, WeightPair]:
     """Convert raw Ascend packed weights to NZ once, without quantizing again.
 
-    Raw inputs use [gate | up]. Routed FP4 GMM1 prepares both planar Prefill and
-    [gate128, up128] Decode layouts. Keep the returned l1 pair intact and immutable;
-    the API selects its layout by actual BS without a timed conversion. Pass shared=True for
-    shared experts, whose GMM1 remains planar. FP8 and GMM2 keep their layout.
-    This is not the CUDA UTCCP transform. Old prepared FP4 routed weights must
-    be regenerated from raw ND inputs; do not transform prepared NZ twice.
+    Raw GMM1 inputs use [gate | up]. W4A8 prepares both the planar Prefill and
+    [gate128, up128] Decode layouts for routed GMM1. Keep the returned l1 pair
+    intact so forward can select the layout for each batch. Pass shared=True
+    when preparing shared experts, whose GMM1 stays planar.
+
+    For A4W4, pass mma_type="fp4xfp4" for both routed and shared weights.
+    Both projections use planar 32-byte NZ blocks. A4W4 forward also accepts
+    intact W4A8-prepared pairs and converts their planar weights as needed.
     """
     import torch
     import torch_npu
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    if mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8"}:
+        raise ValueError("Unsupported quantized mma_type")
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
         weight, scale = _pair(value, name)
@@ -444,6 +508,8 @@ def transform_weights_for_mega_moe(
             weight = weight.view(torch.uint8)  # 重解释 FP4 的位模式，不能做数值类型转换。
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise TypeError("Weights must be packed FP4 int8/uint8 or FP8 E4M3")
+        if mma_type == "fp4xfp4" and weight.dtype != torch.uint8:
+            raise TypeError("A4W4 requires packed FP4 int8/uint8 weights")
         k = weight.shape[-1] * (2 if weight.dtype == torch.uint8 else 1)
         expected = (*weight.shape[:2], k // 64, 2)
         if k % 64:
@@ -454,6 +520,11 @@ def transform_weights_for_mega_moe(
         if scale.dtype != torch.float8_e8m0fnu or tuple(scale.shape) != expected:
             raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int32 [E,N,K/128]")
         scale = scale.contiguous()
+        if mma_type == "fp4xfp4":
+            # Each uint8 carries two unchanged nibbles. Casting the byte tensor
+            # to ordinary NZ puts 32 bytes from one output row in each Cube C0.
+            transformed.append(_NativeFp4WeightPair((_cast_native_fp4_nz(weight), scale)))
+            continue
         if weight.dtype == torch.uint8:
             if name == "l1_weights" and not shared:
                 if weight.shape[1] % 256:
@@ -500,10 +571,11 @@ def mega_moe(
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
-    x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
-    FP8 is copied into the original communication record, never dequantized/requantized.
-    Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
-    No backward or graph guarantee yet.
+    x: BF16 [B,H], (FP8 E4M3 [B,H], E8M0 [B,H/32]), or A4W4 packed
+    (uint8 [B,H/2], E8M0 [B,H/32]).
+    Quantized inputs are copied into the original communication record, never
+    dequantized/requantized. Routed work uses the prefill scheduler;
+    W4 shared strategy switches at B=256. No backward or graph guarantee yet.
     """
     return _run(
         x,
@@ -548,8 +620,16 @@ def _run(
         sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
         shared = (sw1, sw2, ss1, ss2)
     b = sym_buffer
-    if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
-        raise ValueError("x must be nonempty [BS,H] within the buffer capacity")
+    packed_fp4_input = b.mma_type == "fp4xfp4" and data.dtype == torch.uint8
+    width = b.hidden // 2 if packed_fp4_input else b.hidden
+    if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != width:
+        raise ValueError("x must be nonempty [BS,H] (packed FP4: [BS,H/2]) within the buffer capacity")
+    if packed_fp4_input and (
+        scales is None
+        or scales.dtype != torch.float8_e8m0fnu
+        or tuple(scales.shape) != (data.shape[0], b.hidden // 32)
+    ):
+        raise ValueError("packed FP4 x requires E8M0 scales [BS,H/32]")
     if data.device != b._device:
         raise ValueError("x must be on the buffer's creating device")
     expected = (b.num_experts // b.group.size(), b.intermediate_hidden * 2)
@@ -557,16 +637,22 @@ def _run(
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
     if (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
         raise ValueError("Shared expert count does not match the buffer configuration")
-    expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
+    expected_dtype = torch.uint8 if b.mma_type in {"fp8xfp4", "fp4xfp4"} else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
     prepared_inputs = ()
     if w1.dtype == torch.uint8:
-        fused = data.shape[0] <= _extension().small_batch_max_tokens
+        if b.mma_type != "fp4xfp4" and any(
+            isinstance(pair, _NativeFp4WeightPair)
+            for pair in (l1_weights, l2_weights, shared_l1_weights, shared_l2_weights)
+        ):
+            raise ValueError("Native A4W4 weights require mma_type='fp4xfp4'")
+        # A4W4 复用 A8W8 wave，GMM1 只支持 planar 布局；融合 gate/up 布局仅 A8W4 小 BS 生效。
+        fused = b.mma_type == "fp8xfp4" and data.shape[0] <= _extension().small_batch_max_tokens
         if isinstance(l1_weights, _RoutedWeightPair):
             prepared_inputs = (*l1_weights, *l1_weights._planar)
             w1, s1 = l1_weights.select(fused)
-        elif not fused:
+        elif not fused and not isinstance(l1_weights, _NativeFp4WeightPair):
             raise ValueError(
                 "Prefill requires both prepared GMM1 layouts; call transform_weights_for_mega_moe "
                 "on raw ND weights and keep its returned l1 pair intact"
@@ -613,6 +699,14 @@ def _run(
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
             b._prepare(data.shape[0])
+            if b.mma_type == "fp4xfp4":
+                w1 = _native_fp4_weight(w1, l1_weights, "w1", b)
+                w2 = _native_fp4_weight(w2, l2_weights, "w2", b)
+                shared = (
+                    _native_fp4_weight(shared[0], shared_l1_weights, "sw1", b),
+                    _native_fp4_weight(shared[1], shared_l2_weights, "sw2", b),
+                    *shared[2:],
+                )
             result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out)
             if cumulative_stats is not None:
                 cumulative_stats.add_(result[1])
@@ -660,6 +754,64 @@ def fp8_fp4_mega_moe(
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
     _run(
         (sym_buffer.x[:bs], sym_buffer.x_sf[:bs]) if x is None else x,
+        sym_buffer.topk_idx[:bs],
+        sym_buffer.topk_weights[:bs],
+        l1_weights,
+        l2_weights,
+        sym_buffer,
+        shared_l1_weights=shared_l1_weights,
+        shared_l2_weights=shared_l2_weights,
+        out=y,
+        timer=timer,
+        cumulative_stats=cumulative_local_expert_recv_stats,
+    )
+
+
+def fp4_fp4_mega_moe(
+    y: Tensor,
+    l1_weights: WeightPair,
+    l2_weights: WeightPair,
+    sym_buffer: SymmBuffer,
+    shared_l1_weights: WeightPair | None = None,
+    shared_l2_weights: WeightPair | None = None,
+    cumulative_local_expert_recv_stats: Tensor | None = None,
+    recipe: tuple[int, int, int] = (1, 1, 32),
+    activation: str = "swiglu",
+    activation_clamp: float | None = None,
+    fast_math: bool = True,
+    *,
+    x: Tensor | tuple | None = None,
+    timer: Tensor | None = None,
+) -> None:
+    """Write BF16 y in place with A4W4 (MXFP4 activation × MXFP4 weight); return None.
+
+    Positional parameters follow DeepGEMM. Keyword extensions mirror fp8_fp4_mega_moe:
+    x is optional BF16 [BS,H], a packed FP4 pair (uint8 [BS,H/2], E8M0 [BS,H/32]),
+    or omitted to consume the buffer's packed FP4 inputs;
+    timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
+    """
+    if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
+        raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU, no clamp, default math only")
+    if not isinstance(sym_buffer, SymmBuffer):
+        raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if sym_buffer.mma_type != "fp4xfp4":
+        raise ValueError("fp4_fp4_mega_moe requires a SymmBuffer created with mma_type='fp4xfp4'")
+    import torch
+
+    sym_buffer._runtime.ensure_alive()
+    if y.ndim != 2 or y.dtype != torch.bfloat16:
+        raise ValueError("y must be BF16 [BS,H]")
+    bs = y.shape[0]
+    if x is None:
+        data = (sym_buffer.x[:bs], sym_buffer.x_sf[:bs])
+    elif isinstance(x, tuple):
+        data = x
+    elif x.dtype == torch.bfloat16 and tuple(x.shape) == (bs, sym_buffer.hidden):
+        data = x
+    else:
+        raise ValueError("x must be BF16 [BS,H] or a packed FP4 (data, scales) pair")
+    _run(
+        data,
         sym_buffer.topk_idx[:bs],
         sym_buffer.topk_weights[:bs],
         l1_weights,

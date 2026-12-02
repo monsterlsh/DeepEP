@@ -30,30 +30,38 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight_scales1, 4, "weight_scales1");
     CheckTensor(weight_scales2, 4, "weight_scales2");
     const bool prequantized = x_scales.has_value();
-    TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
-                "x must be BF16, or FP8 E4M3 with E8M0 scales");
+    // A4W4 的预量化输入是 2 元素/字节打包的 uint8；A8W4 使用 FP8 E4M3。
+    const bool is_a4w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+    const int64_t activation_elements_per_byte = is_a4w4 ? 2 : 1;
+    const c10::ScalarType activation_dtype =
+        prequantized ? (is_a4w4 ? torch::kUInt8 : c10::ScalarType::Float8_e4m3fn) : torch::kBFloat16;
+    TORCH_CHECK(x.scalar_type() == activation_dtype, "x must be BF16, or quantized ",
+                is_a4w4 ? "packed FP4 uint8" : "FP8 E4M3", " with E8M0 scales");
+    const int64_t bs = x.size(0), h = x.size(1) * (prequantized ? activation_elements_per_byte : 1),
+                  topk = topk_ids.size(1);
     if (prequantized) {
         CheckTensor(*x_scales, 2, "x_scales");
         TORCH_CHECK(x_scales->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
-                        x_scales->sizes() == torch::IntArrayRef({x.size(0), CeilDiv(x.size(1), int64_t{32})}),
+                        x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{32})}),
                     "x_scales must be E8M0 [BS, H/32]");
     }
     TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32, "topk_ids must be int32");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32, "topk_weights must be float32");
-    const bool is_a8w4 = weight1.scalar_type() == torch::kUInt8;
+    // W4 计划（A8W4/A4W4）共用打包 E2M1 权重存储；区别只在激活量化类型。
+    const bool is_w4 = weight1.scalar_type() == torch::kUInt8;
     if (timer.has_value()) {
 #ifndef DEEPEP_MEGAMOE_TIMER
         TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before passing timer");
 #endif
-        TORCH_CHECK(is_a8w4, "MegaMoE timer is supported only by the A8W4 wave kernel");
+        TORCH_CHECK(is_w4, "MegaMoE timer is supported only by the W4 (A8W4/A4W4) wave kernel");
         CheckTensor(*timer, 1, "timer");
         TORCH_CHECK(timer->scalar_type() == torch::kInt64, "timer must be int64");
         TORCH_CHECK(timer->numel() == AscendTimer::TOTAL_BUFFER_SIZE, "timer must contain exactly ",
                     AscendTimer::TOTAL_BUFFER_SIZE, " int64 values");
     }
     TORCH_CHECK(weight2.scalar_type() == weight1.scalar_type(), "weight1 and weight2 must use the same dtype");
-    TORCH_CHECK(is_a8w4 || weight1.scalar_type() == c10::ScalarType::Float8_e4m3fn,
-                "weight1/weight2 must be packed E2M1 uint8 (A8W4) or FP8 E4M3 (A8W8)");
+    TORCH_CHECK(is_w4 || weight1.scalar_type() == c10::ScalarType::Float8_e4m3fn,
+                "weight1/weight2 must be packed E2M1 uint8 (A8W4/A4W4) or FP8 E4M3 (A8W8)");
     TORCH_CHECK(weight_scales1.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                     weight_scales2.scalar_type() == c10::ScalarType::Float8_e8m0fnu,
                 "weight scales must be FP8 E8M0 tensors");
@@ -64,27 +72,29 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         TORCH_CHECK(!tensor->has_value() || tensor->value().device() == x.device(),
                     "optional MegaMoE tensors must be on the same NPU");
     }
-    const int64_t bs = x.size(0), h = x.size(1), topk = topk_ids.size(1);
     const int64_t experts = weight1.size(0), hidden = weight1.size(1);
     TORCH_CHECK(bs > 0 && h >= 1024 && h <= 8192 && h % 32 == 0, "invalid x shape for A5 MegaMoE");
     TORCH_CHECK(topk >= 1 && topk <= 32 && topk_ids.sizes() == topk_weights.sizes() && topk_ids.size(0) == bs,
                 "top-k tensors must have matching [bs, topk] shapes");
     TORCH_CHECK(hidden >= 512 && hidden <= 8192 && hidden % 256 == 0, "invalid weight1 hiddenDim");
-    const int64_t weight1_last = is_a8w4 ? h / 2 : h;
-    const int64_t weight2_last = is_a8w4 ? hidden / 4 : hidden / 2;
+    const int64_t weight1_last = is_w4 ? h / 2 : h;
+    const int64_t weight2_last = is_w4 ? hidden / 4 : hidden / 2;
     TORCH_CHECK(weight1.size(2) == weight1_last,
-                is_a8w4 ? "packed A8W4 weight1 shape must be [local_experts, hiddenDim, h/2]"
-                        : "A8W8 weight1 shape must be [local_experts, hiddenDim, h]");
+                is_w4 ? "packed W4 weight1 shape must be [local_experts, hiddenDim, h/2]"
+                      : "A8W8 weight1 shape must be [local_experts, hiddenDim, h]");
     TORCH_CHECK(weight2.sizes() == torch::IntArrayRef({experts, h, weight2_last}),
-                is_a8w4 ? "packed A8W4 weight2 shape must be [local_experts, h, hiddenDim/4]"
-                        : "A8W8 weight2 shape must be [local_experts, h, hiddenDim/2]");
+                is_w4 ? "packed W4 weight2 shape must be [local_experts, h, hiddenDim/4]"
+                      : "A8W8 weight2 shape must be [local_experts, h, hiddenDim/2]");
     TORCH_CHECK(weight_scales1.sizes() == torch::IntArrayRef({experts, hidden, CeilDiv(h, int64_t{64}), 2}),
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
     TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
+    const bool plan_w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 ||
+                         tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
+                         tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
     TORCH_CHECK(x.device() == workspace_.device() && bs == tiling_.bs && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
-                    is_a8w4 == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
+                    is_w4 == plan_w4,
                 "Input/device/weights differ from the prepared plan");
 
     const bool has_shared = shared_weight1.has_value();
@@ -93,7 +103,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "all four shared weight and scale tensors must be supplied together");
     int64_t shared_experts = 0;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        TORCH_CHECK(is_w4, "shared experts currently require W4 weights (A8W4/A4W4)");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
@@ -121,19 +131,20 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
 
     TORCH_CHECK(shared_experts == tiling_.sharedExpertNum, "Shared experts differ from the prepared plan");
-    torch::Tensor y = out.has_value() ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
+    torch::Tensor y = out.has_value() ? *out : torch::empty({bs, h}, x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
-    TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && y.sizes() == x.sizes(), "out must be BF16 [BS, H]");
+    TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && y.sizes() == torch::IntArrayRef({bs, h}),
+                "out must be BF16 [BS, H]");
     torch::Tensor expert_tokens = torch::empty({experts}, x.options().dtype(torch::kInt32));
 
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
-                       opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2), ptr(weight_scales1),
-                       ptr(weight_scales2), opt(shared_weight1), opt(shared_weight2), opt(shared_weight_scales1),
-                       opt(shared_weight_scales2), ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer),
-                       reinterpret_cast<const uint8_t*>(&tiling_), ffts_);
+    mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_w4 && !is_a4w4, is_a4w4, ptr(context_),
+                       ptr(x), opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
+                       ptr(weight_scales1), ptr(weight_scales2), opt(shared_weight1), opt(shared_weight2),
+                       opt(shared_weight_scales1), opt(shared_weight_scales2), ptr(y), ptr(expert_tokens),
+                       ptr(workspace_), opt(timer), reinterpret_cast<const uint8_t*>(&tiling_), ffts_);
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,

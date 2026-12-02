@@ -38,13 +38,14 @@ def select_hosts(config, ep, master=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
+    parser.add_argument("--ep-size", type=int, choices=(8, 16, 32, 64, 128), default=64)
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
-    parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
+    parser.add_argument("--input", choices=("fp8", "fp4", "bf16"), default="fp8")
+    parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
@@ -63,6 +64,11 @@ def parse_args(argv=None):
         help="Save raw timer and breakdown only; defer JSON parsing",
     )
     parser.add_argument("--wheel", type=Path, help="Reuse this exact shared wheel instead of building on master")
+    parser.add_argument(
+        "--venv",
+        type=Path,
+        help="Absolute venv prefix present on every host; replaces conda activation (CONDA_BASE/CONDA_ENV unused)",
+    )
     parser.add_argument(
         "--skip-build", action="store_true", help="Reuse the unique local wheel matching master's installed package"
     )
@@ -98,6 +104,8 @@ def make_plan(args):
         raise ValueError("Master/SHMEM ports must be distinct unprivileged TCP ports")
     if args.timeout <= 0 or (args.parse_timer and args.no_timer):
         raise ValueError("Invalid timeout or --parse-timer with --no-timer")
+    if (args.input == "fp4" and args.mma_type != "fp4xfp4") or (args.input == "fp8" and args.mma_type != "fp8xfp4"):
+        raise ValueError("--input fp4 requires --mma-type fp4xfp4, --input fp8 requires fp8xfp4")
     user, auth = os.environ.get("REMOTE_USER", getpass.getuser()), os.environ.get("SSH_AUTH", "key")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user) or auth not in {"key", "password"}:
         raise ValueError("Invalid REMOTE_USER or SSH_AUTH (key/password)")
@@ -106,18 +114,24 @@ def make_plan(args):
         raise ValueError("Invalid SSH_PORT")
     hosts = select_hosts(json.loads(args.hosts_file.read_text(encoding="utf-8")), args.ep_size, args.master_ip)
     environment = {name: os.environ.get(name, "") for name in ("CONDA_BASE", "CONDA_ENV", "ASCEND_ENV")}
-    missing = [name for name, value in environment.items() if not value.strip()]
+    names = ("ASCEND_ENV",) if args.venv else ("CONDA_BASE", "CONDA_ENV", "ASCEND_ENV")
+    missing = [name for name in names if not environment[name].strip()]
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
-    for name in ("CONDA_BASE", "ASCEND_ENV"):
+    checked = ("ASCEND_ENV",) if args.venv else ("CONDA_BASE", "ASCEND_ENV")
+    for name in checked:
         if not Path(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
+    venv = str(args.venv) if args.venv else ""
+    if venv and not Path(venv).is_absolute():
+        raise ValueError("--venv must be an absolute path")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
         root=str(root),
         hosts=hosts,
         config=config,
         input=args.input,
+        mma_type=args.mma_type,
         routing=args.routing,
         mode=args.mode,
         timer=not args.no_timer,
@@ -132,6 +146,7 @@ def make_plan(args):
         ssh_port=ssh_port,
         conda_base=environment["CONDA_BASE"],
         conda_env=environment["CONDA_ENV"],
+        venv=venv,
         ascend_env=environment["ASCEND_ENV"],
     )
 
@@ -150,14 +165,20 @@ def remote_script(plan, run_dir, rank, stage, bs=None):
         + (["--bs", str(bs)] if bs is not None else [])
     )
     # 独立进程组只包含本阶段的子进程；连接断开/中断不使用全局 pkill。
-    return f"""set -eo pipefail
-source {q(plan["conda_base"] + "/etc/profile.d/conda.sh")}
+    if plan["venv"]:
+        activation = f"""export TASK_PREFIX={q(plan["venv"])}
+export VIRTUAL_ENV="$TASK_PREFIX"
+"""
+    else:
+        activation = f"""source {q(plan["conda_base"] + "/etc/profile.d/conda.sh")}
 conda activate {q(plan["conda_env"])}
-TASK_CONDA_PREFIX="${{CONDA_PREFIX:?Conda activation failed}}"
-source {q(plan["ascend_env"])}
-export PYTHON="$TASK_CONDA_PREFIX/bin/python"
-export PATH="$TASK_CONDA_PREFIX/bin:$PATH"
-export LD_LIBRARY_PATH={q(plan["root"] + "/third-party/shmem/install/shmem/lib:")}"$TASK_CONDA_PREFIX/lib:${{LD_LIBRARY_PATH:-}}"
+TASK_PREFIX="${{CONDA_PREFIX:?Conda activation failed}}"
+"""
+    return f"""set -eo pipefail
+{activation}source {q(plan["ascend_env"])}
+export PYTHON="$TASK_PREFIX/bin/python"
+export PATH="$TASK_PREFIX/bin:$PATH"
+export LD_LIBRARY_PATH={q(plan["root"] + "/third-party/shmem/install/shmem/lib:")}"$TASK_PREFIX/lib:${{LD_LIBRARY_PATH:-}}"
 unset PYTHONHOME PYTHONPATH ASCEND_LAUNCH_BLOCKING
 cd /tmp
 set -m

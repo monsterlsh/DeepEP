@@ -10,6 +10,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
+| A4W4 推理 | `"fp4xfp4"` | `fp4_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
@@ -17,7 +18,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 
 下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
 
-### 量化推理接口（W4A8、W8A8）
+### 量化推理接口（W4A8、A4W4、W8A8）
 
 ```python
 # 公开调用签名；原位写入 y，返回 None。
@@ -34,30 +35,30 @@ def fp8_fp4_mega_moe(
 | 参数/输入 | 类型、形状与用途 |
 | --- | --- |
 | `y` | 调用方预分配的 BF16 `[B,H]` 输出，不能与输入重叠 |
-| `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + E8M0 `[B,H/32]`，调用前填入 buffer 的前 B 行 |
-| `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
+| `sym_buffer.x / x_sf` | 默认输入：W4A8 为 FP8 E4M3 `[B,H]`，A4W4 为打包 uint8 `[B,H/2]`（每字节两个 FP4）；`x_sf` 均为 E8M0 `[B,H/32]`，调用前填入 buffer 的前 B 行 |
+| `x` | 可选 BF16 `[B,H]`，覆盖 buffer 输入，内部量化为 FP8（W4A8）或 FP4（A4W4），**不是 BF16 GEMM**；A4W4 也可传打包 FP4 对 `(uint8 [B,H/2], E8M0 [B,H/32])` |
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
-| `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
-| `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
+| `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4（W4A8/A4W4）使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
+| `shared_l1_weights / shared_l2_weights` | 仅 W4（W4A8/A4W4）支持。共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
-| `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
+| `timer` | 可选，仅 W4（W4A8/A4W4）支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
 `recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
-在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
+在测试或推理前从原始 ND 权重准备输入。A4W4 使用 `transform_weights_for_mega_moe(raw_w1, raw_w2, mma_type="fp4xfp4")`，共享专家再传入 `shared=True`。这会把每行连续的 64 个 FP4 元素打包进原生 NZ 的 32 字节 C0，GMM1 和 GMM2 在前向时直接读取。W4A8 沿用默认参数。
 
-| 权重 | W4A8，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
+| 权重 | W4A8 / A4W4，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
 | --- | --- | --- | --- |
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |
 | GMM2 | `[L,H,I/2]` | `[L,H,I]` | `[L,H,I/64,2]` |
 
-原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 转换为 Ascend NZ 格式，路由 GMM1 同时保留两套权重和 scale：实际 B≤256 使用 `[gate128, up128]` 融合布局，B>256 使用 `[gate | up]` 配对布局。GMM2 只保留一份。W8A8 的 FP8 权重保持原布局。
+原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4（W4A8/A4W4）转换为 Ascend NZ 格式，W4A8 路由 GMM1 同时保留两套权重和 scale：实际 B≤256 使用 `[gate128, up128]` 融合布局，B>256 使用 `[gate | up]` 配对布局；A4W4 复用 A8W8 wave，路由 GMM1 固定使用配对布局。GMM2 只保留一份。W8A8 的 FP8 权重保持原布局。
 
-请完整保留返回的 `w1`，不要解包重组、原地修改或单独搬运其中的张量。更新权重或更换设备时，从原始 ND 重新转换；已经过 CUDA 专用重排的权重不能直接传入。W4A8 共享专家将首维 L 换成 S，并传入 `shared=True`，共享 GMM1 使用 planar 布局。
+请完整保留返回的 `w1`，不要解包重组、原地修改或单独搬运其中的张量。更新权重或更换设备时，从原始 ND 重新转换；已经过 CUDA 专用重排的权重不能直接传入。W4（W4A8/A4W4）共享专家将首维 L 换成 S，并传入 `shared=True`，共享 GMM1 使用 planar 布局。
 
-下面以 W4A8 为例，`SymmBuffer` 中的模型参数与测试 JSON 含义相同。各 rank 在设置本机 NPU 后建立通信组。
+下面以 W4A8 为例，`SymmBuffer` 中的模型参数与测试 JSON 含义相同。各 rank 在设置本机 NPU 后建立通信组。使用 A4W4 时，权重准备和 `SymmBuffer` 都传 `mma_type="fp4xfp4"`，调用 `fp4_fp4_mega_moe`。buffer 的 `x` 为打包 uint8 `[B,H/2]`。以前用默认参数准备的 W4A8 权重也可传给 A4W4，buffer 会在执行流上转换布局，并复用具有相同版本的权重。
 
 ```python
 from deep_ep_experimental.megamoe import (
@@ -233,9 +234,9 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 `SymmBuffer` 的 `ranks_per_node` 默认为 `0`。同一 EP 组内，各机的 rank 数相同且按机器连续编号时，可填每机参与该组的 rank 数，例如 `8`。
 
-各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input bf16` 只切换 W4A8 的激活输入。
+各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4（W4A8/A4W4）的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input` 只切换 W4 的激活输入，`--mma-type` 切换激活量化精度。
 
-### W4A8 批量测试
+### W4（W4A8/A4W4）批量测试
 
 控制机通过 SSH 访问各节点，每个节点需要 8 张空闲 NPU。各节点使用相同绝对路径的共享 checkout 和匹配的 Conda/CANN 环境。在仓库外创建机器配置，将示例地址替换为分配到的节点，通过 `--hosts-file` 传入。
 
@@ -270,7 +271,8 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | 参数 | 默认 / 作用 |
 | --- | --- |
 | `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
-| `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
+| `--input fp8\|fp4\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4。fp4 仅可与 `--mma-type fp4xfp4` 组合 |
+| `--mma-type fp8xfp4\|fp4xfp4` | 默认 fp8xfp4；fp4xfp4 为 A4W4（激活与权重均为 MXFP4） |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
@@ -351,20 +353,21 @@ python -m pytest experiments/megamoe/tests -q
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
-| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
+| A4W4 推理 | 同输入的 CPU Golden（中间激活按 MXFP4 量化），覆盖打包 FP4 与 BF16 输入、共享专家 | 同 W4A8，`--mma-type fp4xfp4 --input fp4` 走打包输入 |
+| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
 Ascend950 设备验证按配置分别记录：
 
 - 构建安装检查基础包与 MegaMoE wheel，以及 MegaMoE 启用时 Timer 开、关两种构建。
-- 精度覆盖各路径支持的输入类型、路由分布、接收容量边界和多次调用；共享专家用例只在 W4A8 下运行。
+- 精度覆盖各路径支持的输入类型、路由分布、接收容量边界和多次调用；共享专家用例在 W4（W4A8/A4W4）下运行。
 - 生命周期检查同一 buffer 切换 B、多流使用、初始化与销毁，以及多机长时间运行。
 - 各 EP 规模分别核验。性能对照固定输入、软件版本和计时范围，分别记录各测试入口的性能指标。
 
-### W4A8 测试结果
+### W4 测试结果
 
-W4A8 精度覆盖 FP8 和 BF16 两种激活输入、均衡及非均衡路由。小 BS 和 Prefill 的切换可用 B=255/256/257/512、S=0/1/2 检查；同一 buffer 反复切换 `256 → 257 → 256` 可检查同步协议和槽位复用。连续调用还需覆盖 epoch 回绕。CPU Golden 缓存在 `benchmark-golden/`，相同配置可复用。
+W4A8 精度覆盖 FP8 和 BF16 两种激活输入、均衡及非均衡路由。A4W4 复用同一套 Golden，额外覆盖打包 FP4 输入，并把中间激活量化从 MXFP8 换成 MXFP4。小 BS 和 Prefill 的切换可用 B=255/256/257/512、S=0/1/2 检查；同一 buffer 反复切换 `256 → 257 → 256` 可检查同步协议和槽位复用。连续调用还需覆盖 epoch 回绕。CPU Golden 缓存在 `benchmark-golden/`，相同配置可复用。
 
 `batch_launch.py` 在终端输出各 BS 的 `[PERF]` 或 `[ACCURACY SUMMARY]`，报告保存到 `benchmark-runs/ep<EP>_<时间>_<编号>/`。性能来自关闭 Timer 时 profiler 采集的 kernel Duration；原始打点来自单独的采集调用。 流水分析默认解析主节点 rank 0～7，导出时间线 JSON 和各阶段耗时。
 

@@ -73,7 +73,11 @@ struct Config {
     static constexpr uint32_t C0_SIZE_A = AuxGetC0Size<ElementA>();
     static constexpr uint32_t C0_SIZE_C = AuxGetC0Size<ElementC>();
     static constexpr uint32_t C0_SIZE_SCALE = 2U;
-    static constexpr uint32_t C0_SIZE_B = IsA8W4 ? 32U : AuxGetC0Size<ElementB>();
+    // W4A8's dequantizing prologue takes 16-byte C0. Native MX reads standard
+    // 32-byte nZ blocks; use the same element count as its CATLASS GM-to-L1 copy.
+    static constexpr uint32_t C0_SIZE_B =
+        IsA8W4 ? 32U : (IsWeightNZ ? Catlass::BYTE_PER_C0 * 8U / Catlass::SizeOfBits<ElementB>::value
+                                  : AuxGetC0Size<ElementB>());
     static constexpr uint32_t C0_SIZE_BIAS = AuxGetC0Size<BiasType>();
 
     using LayoutA = Te::NDExtLayoutPtn;

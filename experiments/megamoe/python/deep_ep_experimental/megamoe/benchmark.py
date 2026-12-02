@@ -85,12 +85,13 @@ def accuracy(
     group,
     golden_dir,
     input_kind,
+    mma_type="fp8xfp4",
 ):
     import numpy as np
     from .golden import cache_path, compare, contract, load
     from .reference import error_metrics
 
-    spec = contract(config, world, bs, input_kind, routing, check_tokens)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, mma_type)
     expected, expected_local, selected = load(golden_dir, spec, rank)
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
@@ -118,7 +119,8 @@ def main():
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8", "fp4"), default="bf16")
+    parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),
@@ -155,8 +157,8 @@ def main():
 
 def run(args, config, group):
     import torch
-    from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
-    from .reference import make_weights, quantize_input
+    from .api import SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+    from .reference import make_weights, quantize_fp4_input, quantize_input
     from .validation import collective_check
 
     rank, world = group.rank(), group.size()
@@ -168,6 +170,7 @@ def run(args, config, group):
             config,
             args.mode,
             args.input,
+            args.mma_type,
             args.routing,
             args.timer,
             args.timer_ranks,
@@ -186,7 +189,11 @@ def run(args, config, group):
         error = None
         try:
             for bs in config["bs_values"]:
-                load(args.golden_dir, contract(config, world, bs, args.input, args.routing, args.check_tokens), rank)
+                load(
+                    args.golden_dir,
+                    contract(config, world, bs, args.input, args.routing, args.check_tokens, args.mma_type),
+                    rank,
+                )
         except Exception as failure:
             error = f"rank={rank} Golden validation: {failure}"
         collective_check(group, "accuracy Golden cache", error)
@@ -203,6 +210,7 @@ def run(args, config, group):
     manifest = dict(
         config=config,
         input=args.input,
+        mma_type=args.mma_type,
         mode=args.mode,
         routing=args.routing,
         ep_size=world,
@@ -211,7 +219,7 @@ def run(args, config, group):
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
         device_communication="shmem_mte",
-        api="fp8_fp4_mega_moe",
+        api="fp4_fp4_mega_moe" if args.mma_type == "fp4xfp4" else "fp8_fp4_mega_moe",
         numerical_contract="ascend_post_gmm2_route_weight_v1",
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
@@ -222,6 +230,7 @@ def run(args, config, group):
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+        mma_type=args.mma_type,
         **model,
     )
 
@@ -230,17 +239,17 @@ def run(args, config, group):
         return (torch.from_numpy(data).npu(), torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
 
     if args.timer and not buffer.timer_enabled:
-        raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
+        raise RuntimeError("Timer requires a W4 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = transform_weights_for_mega_moe(*map(device_pair, raw), mma_type=args.mma_type)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
             model["num_shared_experts"], model["hidden"], model["intermediate_hidden"], config["seed"] + 100000
         )
-        shared = transform_weights_for_mega_moe(*map(device_pair, shared_raw), shared=True)
+        shared = transform_weights_for_mega_moe(*map(device_pair, shared_raw), shared=True, mma_type=args.mma_type)
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
         case = rank_dir / f"bs_{bs}"
@@ -248,7 +257,18 @@ def run(args, config, group):
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)
         if args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
+        elif args.input == "fp4":
+            if args.mma_type != "fp4xfp4":
+                raise ValueError("--input fp4 requires --mma-type fp4xfp4")
+            codes, scale = quantize_fp4_input(x)
+            from .reference import pack_fp4_codes
+
+            buffer.x[:bs].copy_(torch.from_numpy(pack_fp4_codes(codes)).npu())
+            buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
+            activation = None
         else:
+            if args.mma_type != "fp8xfp4":
+                raise ValueError("--input fp8 requires --mma-type fp8xfp4")
             data, scale = quantize_input(x)
             buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
             buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
@@ -272,7 +292,8 @@ def run(args, config, group):
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
-            fp8_fp4_mega_moe(
+            launch = fp4_fp4_mega_moe if args.mma_type == "fp4xfp4" else fp8_fp4_mega_moe
+            launch(
                 result,
                 *prepared,
                 buffer,
@@ -322,6 +343,7 @@ def run(args, config, group):
                 group=group,
                 golden_dir=args.golden_dir,
                 input_kind=args.input,
+                mma_type=args.mma_type,
             )
             (case / "accuracy.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
             if not all(item["passed"] for item in reports):

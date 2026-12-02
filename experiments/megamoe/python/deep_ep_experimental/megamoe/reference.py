@@ -3,7 +3,7 @@
 
 """Small NumPy oracle; no custom operators and no communication implementation.
 
-Finite test data only. BF16/GMM output rounding and MXFP8 intermediate rounding
+Finite test data only. BF16/GMM output rounding and MXFP8/MXFP4 intermediate rounding
 are modeled; this is not a bitwise emulator of Cube accumulation or exp.
 """
 
@@ -59,6 +59,47 @@ def dequantize_input(codes, scales):
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
+def fp4_encode(x):
+    """Round-to-nearest-even E2M1 encode over the 8 nonnegative codes (finite inputs only)."""
+    x = np.asarray(x, dtype=np.float32)
+    if not np.isfinite(x).all():
+        raise ValueError("FP4 conversion requires finite values")
+    value = np.minimum(np.abs(x), 6)
+    positive = FP4[:8]
+    upper = np.searchsorted(positive, value).clip(0, 7)
+    lower = np.maximum(upper - 1, 0)
+    dl, du = value - positive[lower], positive[upper] - value
+    choose_low = (dl < du) | ((dl == du) & ((lower % 2) == 0))
+    code = np.where(choose_low, lower, upper).astype(np.uint8)
+    return code | (np.signbit(x).astype(np.uint8) << 3)
+
+
+def quantize_fp4_input(x):
+    """ComputeMaxExp/ComputeScale (E2M1): floor(log2(block_amax))-2, block size 32."""
+    x = bf16(x)
+    if x.shape[-1] % 32 or not np.isfinite(x).all():
+        raise ValueError("Finite inputs and K divisible by 32 are required")
+    blocks = x.reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
+    maximum = np.abs(blocks).max(axis=-1)
+    exponent = np.maximum(np.floor(np.log2(np.maximum(maximum, 2.0**-119))) - 2, -127)
+    scale = np.exp2(exponent).astype(np.float32)
+    codes = fp4_encode((blocks / scale[..., None]).reshape(x.shape))
+    return codes, (exponent + 127).astype(np.uint8)
+
+
+def dequantize_fp4_input(codes, scales):
+    scale = np.exp2(np.asarray(scales, dtype=np.int16) - 127).astype(np.float32)
+    return FP4[np.asarray(codes, dtype=np.uint8)] * np.repeat(scale, 32, axis=-1)
+
+
+def pack_fp4_codes(codes):
+    """Pack per-element E2M1 codes into uint8 [..., K/2]; the low nibble is the even element."""
+    codes = np.asarray(codes, dtype=np.uint8)
+    if codes.shape[-1] % 2:
+        raise ValueError("Packed FP4 requires an even K")
+    return ((codes[..., ::2] & 15) | ((codes[..., 1::2] & 15) << 4)).astype(np.uint8)
+
+
 def unpack_weight(pair):
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)
@@ -81,21 +122,24 @@ def make_weights(experts, hidden, intermediate, seed):
     return tuple(result)
 
 
-def expert_forward(x, w1, w2):
+def expert_forward(x, w1, w2, precision="fp8"):
     first = bf16(x @ w1.T)
     gate, up = np.split(first, 2, axis=-1)
     activated = bf16(gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up)
-    quantized = dequantize_input(*quantize_input(activated))
+    if precision == "fp4":
+        quantized = dequantize_fp4_input(*quantize_fp4_input(activated))
+    else:
+        quantized = dequantize_input(*quantize_input(activated))
     return bf16(quantized @ w2.T)
 
 
-def local_reference(x, indices, weights, l1, l2, first_expert):
+def local_reference(x, indices, weights, l1, l2, first_expert, precision="fp8"):
     """One rank's contribution to one source rank. l1/l2 contain local experts only."""
     result = np.zeros_like(x, dtype=np.float32)
     for local in range(len(l1)):
         token, slot = np.where(indices == first_expert + local)
         if token.size:
-            contribution = expert_forward(x[token], l1[local], l2[local])
+            contribution = expert_forward(x[token], l1[local], l2[local], precision)
             np.add.at(result, token, contribution * weights[token, slot, None])
     return result
 

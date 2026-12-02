@@ -79,8 +79,18 @@ private:
                                                                        tilingData->mGroupsPerWave * L1_TILE_M_256
                                                                  : tilingData->maxOutputSize;
         workspaceSize = 0;
+        // A4W4 的激活按 2 元素/字节打包：通信记录始终打包；GMM1 输出（ActivationQuant）
+        // 仅在原生 A4W4_NZ 泛型路径保持 FP4，混合 A4W4 会提升为 FP8。
+        const int64_t dispatchElementsPerByte =
+            (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
+             tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ)
+                ? 2
+                : 1;
+        const int64_t activationElementsPerByte =
+            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ ? 2 : 1;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h, ALIGN_512);
+        workspaceSize +=
+            Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h / dispatchElementsPerByte, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
@@ -97,8 +107,9 @@ private:
         }
 
         activationQuantDataPtr = base + workspaceSize;
-        workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(
+            SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF / activationElementsPerByte,
+            ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(

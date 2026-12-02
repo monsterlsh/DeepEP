@@ -52,7 +52,7 @@ struct QuantProcessScratch {
 template <typename TopkWeightsType, typename ActivationType, bool TopkWeightsPrefetch>
 __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProcessConfig& config,
                                            QuantProcessScratch<ActivationType>& scratch,
-                                           const LocalTensor<ActivationType>& xOutTensor, int32_t tokenIndex,
+                                           const LocalTensor<uint8_t>& xOutTensor, int32_t tokenIndex,
                                            TEventID event)
 {
     if constexpr (TopkWeightsPrefetch) {
@@ -96,6 +96,8 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
     scales.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.inputScaleGmAddr));
     output.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
     const uint32_t scaleBytes = config.quantScaleNumAlignPerToken;
+    // 预量化输入保持原打包密度：FP8 为 1 元素/字节，FP4 为 2 元素/字节。
+    const uint32_t inputBytes = hidden / PackedElementTraits<ActivationType>::ELEMENTS_PER_BYTE;
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     for (uint32_t index = 0; index < range.count; ++index) {
@@ -104,7 +106,8 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
         auto buffer = (index % DOUBLE_BUFFER == 0 ? scratch.xOutTensor0 : scratch.xOutTensor1)
                           .template ReinterpretCast<uint8_t>();
         WaitFlag<HardEvent::MTE3_MTE2>(event);
-        DataCopyPad(buffer, input[row * hidden], {1U, hidden, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+        DataCopyPad(buffer, input[row * inputBytes], {1U, static_cast<uint16_t>(inputBytes), 0U, 0U, 0U},
+                    {false, 0U, 0U, 0U});
         DataCopyPad(buffer[config.quantTokenAlignBytes], scales[row * scaleBytes], {1U, scaleBytes, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
         SetFlag<HardEvent::MTE2_MTE3>(event);
@@ -156,7 +159,9 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         bool useFirstBuffer = index % DOUBLE_BUFFER == 0;
         auto event = useFirstBuffer ? EVENT_ID0 : EVENT_ID1;
         auto xInTensor = useFirstBuffer ? scratch.xInTensor0 : scratch.xInTensor1;
-        auto xOutTensor = useFirstBuffer ? scratch.xOutTensor0 : scratch.xOutTensor1;
+        // FP4 的 xOut 以 nibble 计数，权重/scale 的字节偏移必须走 uint8 视图。
+        auto xOutTensor = (useFirstBuffer ? scratch.xOutTensor0 : scratch.xOutTensor1)
+                              .template ReinterpretCast<uint8_t>();
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
         DataCopyPad(xInTensor, srcGlobalTensor[static_cast<uint64_t>(index) * hiddenDim], xCopyInParams,
                     xCopyInPadParams);
@@ -182,8 +187,7 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         }
         SetFlag<AscendC::HardEvent::V_MTE3>(event);
         WaitFlag<AscendC::HardEvent::V_MTE3>(event);
-        auto xOutBytesTensor = xOutTensor.template ReinterpretCast<uint8_t>();
-        DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * config.quantTokenScaleAlignBytes], xOutBytesTensor,
+        DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * config.quantTokenScaleAlignBytes], xOutTensor,
                     xCopyOutParams);
         SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
     }
