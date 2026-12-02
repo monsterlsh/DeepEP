@@ -79,15 +79,10 @@ private:
                                                                        tilingData->mGroupsPerWave * L1_TILE_M_256
                                                                  : tilingData->maxOutputSize;
         workspaceSize = 0;
-        // A4W4 的激活按 2 元素/字节打包：通信记录始终打包；GMM1 输出（ActivationQuant）
-        // 仅在原生 A4W4_NZ 泛型路径保持 FP4，混合 A4W4 会提升为 FP8。
-        const int64_t dispatchElementsPerByte =
-            (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-             tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ)
-                ? 2
-                : 1;
-        const int64_t activationElementsPerByte =
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ ? 2 : 1;
+        const bool isNativeFp4 = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
+                                 tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ;
+        const int64_t dispatchElementsPerByte = isNativeFp4 ? 2 : 1;
+        const int64_t activationElementsPerByte = dispatchElementsPerByte;
         dispatchRevDataPtr = base;
         workspaceSize +=
             Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h / dispatchElementsPerByte, ALIGN_512);
@@ -162,8 +157,9 @@ private:
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
 
-        if (tilingData->topoType == TOPO_TYPE_MTE && (tilingData->combineQuantMode != COMBINE_NO_QUANT ||
-                                                      tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4)) {
+        const bool usesTokenCombine = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
+                                      tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4;
+        if (useMteWaveCombine && (tilingData->combineQuantMode != COMBINE_NO_QUANT || usesTokenCombine)) {
             // A8W4 非量化 Combine：每个 slice 按首 M-group 独占一个 64B 计数槽。
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区仍位于连续 flag reset 范围内，每次算子调用统一清零；量化路径布局不变。

@@ -51,9 +51,10 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
-    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
-    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
+    using Policy = Catlass::Gemm::MmadMx<Arch, !Config::IS_A4W4_ND, Config::MX_SCALE_FACTOR_K, 1, false,
+                                         Config::MX_L1_STAGES, Config::MX_L1_STAGES, 2, 2>;
+    using L1 = tla::Shape<tla::Int<Config::MX_TILE_M>, tla::Int<Config::MX_TILE_N>, tla::Int<Config::MX_L1_K>>;
+    using L0 = tla::Shape<tla::Int<Config::MX_TILE_M>, tla::Int<Config::MX_TILE_N>, tla::Int<Config::MX_L0_K>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
@@ -83,8 +84,10 @@ public:
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
     __aicore__ inline ~CatlassMxMatmul()
     {
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        if constexpr (!Config::IS_A4W4_ND) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
     }
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {

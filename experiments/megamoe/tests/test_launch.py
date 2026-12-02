@@ -64,6 +64,22 @@ def test_missing_environment_is_explicit(configuration, monkeypatch):
         launcher.make_plan(launcher.parse_args(configuration))
 
 
+@pytest.mark.parametrize("method", ["nz", "nd"])
+def test_a4w4_benchmark_propagates_method_and_reuses_golden(configuration, tmp_path, monkeypatch, method):
+    monkeypatch.setenv("CONDA_BASE", str(tmp_path))
+    monkeypatch.setenv("ASCEND_ENV", str(tmp_path / "set_env.sh"))
+    args = launcher.parse_args([*configuration, "--input", "bf16", "--mma-type", "fp4xfp4", "--a4w4-method", method])
+    plan = launcher.make_plan(args)
+    node_spec = importlib.util.spec_from_file_location("megamoe_batch_node", SCRIPTS / "batch_node.py")
+    node = importlib.util.module_from_spec(node_spec)
+    node_spec.loader.exec_module(node)
+    command = node.benchmark_command(plan, tmp_path, 0, 96)
+    assert command[command.index("--a4w4-method") + 1] == method
+    golden = node.golden_command(plan, tmp_path, 0, 96)
+    assert golden == node.golden_command({**plan, "a4w4_method": "nz"}, tmp_path, 0, 96)
+    assert "--a4w4-method" not in golden
+
+
 def test_master_override_and_default(configuration):
     hosts = [f"192.0.2.{i}" for i in range(1, 5)]
     assert launcher.select_hosts({"hosts": hosts}, 32) == hosts

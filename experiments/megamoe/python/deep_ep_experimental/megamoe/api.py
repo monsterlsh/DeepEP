@@ -32,7 +32,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 7:
+    if getattr(extension, "api_protocol", None) != 8:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -61,10 +61,21 @@ def _pair(value, name):
     return value
 
 
-def _check_fp4_weight_format(weight, name):
+def _check_a4w4_method(mma_type, method):
+    if method not in ("nz", "nd"):
+        raise ValueError("a4w4_method must be 'nz' or 'nd'")
+    if method == "nd" and mma_type != "fp4xfp4":
+        raise ValueError("a4w4_method='nd' requires mma_type='fp4xfp4'")
+
+
+def _check_fp4_weight_format(weight, name, *, nd=False):
     import torch_npu
 
     actual = torch_npu.get_npu_format(weight)
+    if nd:
+        if actual != 2 or not weight.is_contiguous():
+            raise ValueError(f"{name}: a4w4_method='nd' requires contiguous packed ND weights, got format={actual}")
+        return
     # 请求 NZ(29) 不等于返回码必为29：torch_npu 将 FP4 C0=32 映射成 uint8 C0=16(50)。
     # 不能放行所有 NZ 子格式，uint8 C0=32(51) 并非本路径的打包布局。
     if actual not in (29, 50):
@@ -95,6 +106,7 @@ class SymmBuffer:
         mma_type: str = "fp8xfp4",
         activation: str = "swiglu",
         *,
+        a4w4_method: str = "nz",
         ranks_per_node: int = 0,
         timeout: int = 120,
         need_grad: bool = False,
@@ -126,6 +138,7 @@ class SymmBuffer:
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
+            _check_a4w4_method(mma_type, a4w4_method)
             if mma_type not in {"fp8xfp4", "fp4xfp4"} and num_shared_experts:
                 raise ValueError("Shared experts currently require W4 weights (fp8xfp4/fp4xfp4)")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
@@ -159,6 +172,7 @@ class SymmBuffer:
             intermediate_hidden,
             num_shared_experts,
             mma_type,
+            a4w4_method,
             activation,
             ranks_per_node,
             timeout,
@@ -199,6 +213,7 @@ class SymmBuffer:
         self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
+        self._a4w4_method = a4w4_method
         self.ranks_per_node = ranks_per_node
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
@@ -274,6 +289,7 @@ class SymmBuffer:
             ext.ffts_config(),
             address,
             runtime.native.capacity,
+            self.a4w4_method == "nd",
         )
         self._plan_bs = bs
 
@@ -286,7 +302,8 @@ class SymmBuffer:
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, "prepare", error, bs)
+            signature = (bs, self.a4w4_method) if self.mma_type == "fp4xfp4" else bs
+            collective_check(self.group, "prepare", error, signature)
             try:
                 runtime = self._runtime
                 if self.mma_type == "bf16xbf16":
@@ -300,6 +317,11 @@ class SymmBuffer:
                 error = str(failure)
             collective_check(self.group, f"prepare BS={bs}", error)
         return self
+
+    @property
+    def a4w4_method(self) -> str:
+        """Physical weight layout selected when this buffer was constructed."""
+        return self._a4w4_method
 
     @property
     def workspace_bytes(self) -> int:
@@ -429,7 +451,7 @@ class _RoutedWeightPair(tuple):
 
 
 class _NativeFp4WeightPair(tuple):
-    """Planar weight prepared as ordinary uint8 NZ, with 64 FP4 values per C0."""
+    """Planar weight prepared for A4W4 in its buffer's physical ND or NZ layout."""
 
     __slots__ = ()
 
@@ -476,8 +498,9 @@ def transform_weights_for_mega_moe(
     *,
     shared: bool = False,
     mma_type: str = "fp8xfp4",
+    a4w4_method: str = "nz",
 ) -> tuple[WeightPair, WeightPair]:
-    """Convert raw Ascend packed weights to NZ once, without quantizing again.
+    """Prepare raw Ascend packed weights once, preserving quantized values.
 
     Raw GMM1 inputs use [gate | up]. W4A8 prepares both the planar Prefill and
     [gate128, up128] Decode layouts for routed GMM1. Keep the returned l1 pair
@@ -485,8 +508,9 @@ def transform_weights_for_mega_moe(
     when preparing shared experts, whose GMM1 stays planar.
 
     For A4W4, pass mma_type="fp4xfp4" for both routed and shared weights.
-    Both projections use planar 32-byte NZ blocks. A4W4 forward also accepts
-    intact W4A8-prepared pairs and converts their planar weights as needed.
+    Match a4w4_method to the buffer: "nz" uses planar 32-byte NZ blocks and
+    "nd" uses contiguous row-major packed bytes for both projections.
+    A4W4 NZ also accepts intact W4A8-prepared pairs from older callers.
     """
     import torch
     import torch_npu
@@ -495,6 +519,7 @@ def transform_weights_for_mega_moe(
         raise NotImplementedError("Only SwiGLU is supported")
     if mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8"}:
         raise ValueError("Unsupported quantized mma_type")
+    _check_a4w4_method(mma_type, a4w4_method)
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
         weight, scale = _pair(value, name)
@@ -504,6 +529,8 @@ def transform_weights_for_mega_moe(
             raise ValueError(f"{name}: weights must be [E,N,K] or packed [E,N,K/2]")
         if weight.dtype in {torch.int8, torch.uint8} and torch_npu.get_npu_format(weight) in (29, 50):
             raise ValueError(f"{name}: prepare from raw ND weights, not already converted NZ weights")
+        if a4w4_method == "nd" and torch_npu.get_npu_format(weight) != 2:
+            raise ValueError(f"{name}: prepare A4W4 ND from raw ND weights")
         if weight.dtype == torch.int8:
             weight = weight.view(torch.uint8)  # 重解释 FP4 的位模式，不能做数值类型转换。
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
@@ -521,9 +548,8 @@ def transform_weights_for_mega_moe(
             raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int32 [E,N,K/128]")
         scale = scale.contiguous()
         if mma_type == "fp4xfp4":
-            # Each uint8 carries two unchanged nibbles. Casting the byte tensor
-            # to ordinary NZ puts 32 bytes from one output row in each Cube C0.
-            transformed.append(_NativeFp4WeightPair((_cast_native_fp4_nz(weight), scale)))
+            packed = weight.contiguous() if a4w4_method == "nd" else _cast_native_fp4_nz(weight)
+            transformed.append(_NativeFp4WeightPair((packed, scale)))
             continue
         if weight.dtype == torch.uint8:
             if name == "l1_weights" and not shared:
@@ -675,7 +701,7 @@ def _run(
             ("shared_l2_weights", shared[1]),
         ):
             if weight is not None:
-                _check_fp4_weight_format(weight, name)
+                _check_fp4_weight_format(weight, name, nd=b.a4w4_method == "nd")
     if cumulative_stats is not None:
         stats = cumulative_stats
         if (
@@ -699,7 +725,7 @@ def _run(
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
             b._prepare(data.shape[0])
-            if b.mma_type == "fp4xfp4":
+            if b.mma_type == "fp4xfp4" and b.a4w4_method == "nz":
                 w1 = _native_fp4_weight(w1, l1_weights, "w1", b)
                 w2 = _native_fp4_weight(w2, l2_weights, "w2", b)
                 shared = (

@@ -160,9 +160,10 @@ def test_format_cast_returning_nd_fails_at_preparation(backend, monkeypatch):
         api.transform_weights_for_mega_moe(pair, pair)
 
 
-def _fp4_buffer(backend, max_tokens=17, shared=0):
+def _fp4_buffer(backend, max_tokens=17, shared=0, method="nz"):
     return api.SymmBuffer(
-        backend.buffer.group, 4, max_tokens, 2, 1024, 256, num_shared_experts=shared, mma_type="fp4xfp4"
+        backend.buffer.group, 4, max_tokens, 2, 1024, 256, num_shared_experts=shared, mma_type="fp4xfp4",
+        a4w4_method=method,
     )
 
 
@@ -173,8 +174,10 @@ def _raw_weights():
     return raw
 
 
-def test_a4w4_buffer_allocates_packed_activations_and_plans(backend):
-    buf = _fp4_buffer(backend)
+@pytest.mark.parametrize("method", ["nz", "nd"])
+@pytest.mark.parametrize("explicit_input", [False, True])
+def test_a4w4_buffer_allocates_packed_activations_and_plans(backend, method, explicit_input):
+    buf = _fp4_buffer(backend, method=method)
     try:
         assert buf.x.shape == (17, 512) and buf.x.dtype == "uint8"
         assert buf.x_sf.shape == (17, 32) and buf.x_sf.dtype == "float8_e8m0fnu"
@@ -186,30 +189,36 @@ def test_a4w4_buffer_allocates_packed_activations_and_plans(backend):
         buf.x.data[:] = np.arange(17 * 512, dtype=np.uint8).reshape(17, 512) % 251
         buf.x_sf.data[:] = 127
         buf.validate_inputs(17)
-        w1, w2 = api.transform_weights_for_mega_moe(*_raw_weights(), mma_type="fp4xfp4")
-        api.fp4_fp4_mega_moe(y, w1, w2, buf)
+        w1, w2 = api.transform_weights_for_mega_moe(*_raw_weights(), mma_type="fp4xfp4", a4w4_method=method)
+        packed = (buf.x, buf.x_sf)
+        if explicit_input:
+            packed = (Tensor(255 - buf.x.data, "uint8"), Tensor(buf.x_sf.data - 2, "float8_e8m0fnu"))
+        api.fp4_fp4_mega_moe(y, w1, w2, buf, x=packed if explicit_input else None)
         launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
         assert launch[0].dtype == "uint8" and launch[1].dtype == "float8_e8m0fnu"
-        np.testing.assert_array_equal(launch[0].data, buf.x.data[:17])
-        np.testing.assert_array_equal(launch[1].data, buf.x_sf.data[:17])
+        np.testing.assert_array_equal(launch[0].data, packed[0].data)
+        np.testing.assert_array_equal(launch[1].data, packed[1].data)
         assert launch[8] is None and launch[-1] is y
         assert buf._plan.args[5] is False and buf._plan.args[6] is True
+        assert buf._plan.args[-1] is (method == "nd")
         assert launch[4] is w1[0] and launch[5] is w2[0]
     finally:
         buf.destroy()
 
 
 @pytest.mark.parametrize("bs", [17, 96, 256, 257])
-def test_a4w4_keeps_planar_gmm1_layout_for_every_bs(backend, bs):
-    buf = _fp4_buffer(backend, max_tokens=max(257, bs))
+@pytest.mark.parametrize("method", ["nz", "nd"])
+def test_a4w4_keeps_planar_gmm1_layout_for_every_bs(backend, bs, method):
+    buf = _fp4_buffer(backend, max_tokens=max(257, bs), method=method)
     try:
         buf.topk_idx.data[:] = [0, 1]
         buf.topk_weights.data[:] = [0.5, 0.5]
-        w1, w2 = api.transform_weights_for_mega_moe(*_raw_weights(), mma_type="fp4xfp4")
+        w1, w2 = api.transform_weights_for_mega_moe(*_raw_weights(), mma_type="fp4xfp4", a4w4_method=method)
         x = Tensor(np.ones((bs, 1024)), "bfloat16")
         api.fp4_fp4_mega_moe(Tensor(np.zeros((bs, 1024)), "bfloat16"), w1, w2, buf, x=x)
         launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
         assert launch[4] is w1[0]
+        assert launch[0] is x and launch[1] is None
         assert buf._plan.bs == bs
     finally:
         buf.destroy()
@@ -229,18 +238,79 @@ def test_a4w4_rejects_wrong_buffer_or_unpacked_scales(backend):
         buf.destroy()
 
 
-def test_a4w4_timer_and_shared_experts_stay_available(backend):
-    buf = _fp4_buffer(backend, shared=2)
+@pytest.mark.parametrize("method", ["nz", "nd"])
+def test_a4w4_timer_and_shared_experts_stay_available(backend, method):
+    buf = _fp4_buffer(backend, shared=2, method=method)
     try:
         y = Tensor(np.zeros((17, 1024)), "bfloat16")
         timer = buf.allocate_timer()
         assert not timer.data.any()
-        w1, w2 = api.transform_weights_for_mega_moe(*_raw_weights(), mma_type="fp4xfp4")
-        sw1, sw2 = api.transform_weights_for_mega_moe(*_raw_weights(), mma_type="fp4xfp4", shared=True)
+        options = dict(mma_type="fp4xfp4", a4w4_method=method)
+        w1, w2 = api.transform_weights_for_mega_moe(*_raw_weights(), **options)
+        sw1, sw2 = api.transform_weights_for_mega_moe(*_raw_weights(), shared=True, **options)
         api.fp4_fp4_mega_moe(y, w1, w2, buf, shared_l1_weights=sw1, shared_l2_weights=sw2, timer=timer)
         launch = [e[1] for e in backend.events if isinstance(e, tuple) and e[0] == "launch"][-1]
         assert launch[8] is timer
         assert launch[9] is sw1[0] and launch[11] is sw1[1]
+    finally:
+        buf.destroy()
+
+
+def test_a4w4_nd_preserves_packed_rows_and_scales_without_format_casts(backend):
+    rng = np.random.default_rng(17)
+    raw = _raw_weights()
+    for packed, scale in raw:
+        packed.data = rng.integers(256, size=(*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.uint8)[..., ::2]
+        scale.data[:] = rng.integers(116, 136, size=scale.shape, dtype=np.uint8)
+    prepared = api.transform_weights_for_mega_moe(*raw, mma_type="fp4xfp4", a4w4_method="nd")
+    for (packed, scale), (weight, sf) in zip(raw, prepared):
+        assert weight.is_contiguous() and weight.npu_format == 2
+        np.testing.assert_array_equal(weight.data, packed.data)
+        np.testing.assert_array_equal(sf.data, scale.data)
+    assert not any(isinstance(e, tuple) and e[0] == "format_cast" for e in backend.events)
+
+
+@pytest.mark.parametrize("method,other", [("nz", "nd"), ("nd", "nz")])
+@pytest.mark.parametrize("slot", range(4))
+def test_a4w4_rejects_crossed_routed_and_shared_layouts(backend, method, other, slot):
+    buf = _fp4_buffer(backend, shared=2, method=method)
+    try:
+        raw = _raw_weights()
+        options = dict(mma_type="fp4xfp4", a4w4_method=method)
+        pairs = [
+            *api.transform_weights_for_mega_moe(*raw, **options),
+            *api.transform_weights_for_mega_moe(*raw, shared=True, **options),
+        ]
+        pairs[slot] = api.transform_weights_for_mega_moe(
+            *raw, shared=slot >= 2, mma_type="fp4xfp4", a4w4_method=other
+        )[slot % 2]
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        with pytest.raises(ValueError, match="format="):
+            api.fp4_fp4_mega_moe(y, *pairs[:2], buf, *pairs[2:])
+        assert not any(isinstance(e, tuple) and e[0] == "launch" for e in backend.events)
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("mma_type,method", [("fp4xfp4", "foo"), ("fp8xfp4", "nd")])
+def test_a4w4_method_must_match_mma_type(backend, mma_type, method):
+    with pytest.raises(ValueError, match="a4w4_method"):
+        api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, mma_type=mma_type, a4w4_method=method)
+    with pytest.raises(ValueError, match="a4w4_method"):
+        api.transform_weights_for_mega_moe(*_raw_weights(), mma_type=mma_type, a4w4_method=method)
+
+
+def test_prepare_checks_a4w4_method_across_ranks(backend, monkeypatch):
+    buf = _fp4_buffer(backend, method="nd")
+    try:
+        def mismatched(output, value, **kwargs):
+            assert value == (None, (17, "nd"))
+            output[:] = [value, (None, (17, "nz"))]
+
+        monkeypatch.setattr(backend.dist, "all_gather_object", mismatched)
+        with pytest.raises(ValueError, match="ranks disagree"):
+            buf.prepare(17)
+        assert buf._plan is None
     finally:
         buf.destroy()
 

@@ -11,7 +11,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 7;
+    module.attr("api_protocol") = 8;
     module.attr("quantized_enabled") = true;
     module.attr("a4w4_enabled") = true;
     using deepep::megamoe::Plan;
@@ -20,7 +20,11 @@ PYBIND11_MODULE(_C, module)
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, bool, int64_t, int64_t, uint64_t,
-                      uint64_t, int64_t>())
+                      uint64_t, int64_t, bool>(),
+             py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
+             py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("is_a4w4"), py::arg("shared_experts"),
+             py::arg("ranks_per_node"), py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"),
+             py::arg("use_a4w4_nd") = false)
         .def("forward", &Plan::forward)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     module.attr("bf16_enabled") = true;

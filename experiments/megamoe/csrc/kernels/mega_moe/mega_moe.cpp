@@ -16,6 +16,7 @@
 #include "common/mega_moe_constants.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mega_moe_wave_a8w8.hpp"
+#include "mega_moe_wave_a4w4.hpp"
 #include "mega_moe_wave_a8w4.hpp"
 #endif
 
@@ -24,7 +25,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false, bool IsA4W4 = false>
+template <bool IsA8W4, bool FuseGateUp = false, uint8_t A4W4Mode = MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                        GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2, GM_ADDR weight_scales1,
@@ -37,11 +38,16 @@ __schedmode__(1) __global__
     InitSocState();
     util_set_ffts_config(ffts_addr);
     constexpr int32_t kDispatchE4M3 = 4;
-    if constexpr (IsA4W4) {
-        // A4W4：激活与权重同为 MXFP4，两段 GMM 均走泛型 FP4 路径。
-        MegaMoeImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, MegaMoeImpl::E2M1_QUANT,
-                                     MegaMoeImpl::COMBINE_NO_QUANT, false, false>
-            op;
+    if constexpr (A4W4Mode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
+                  A4W4Mode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ) {
+        using NativeNd = MegaMoeImpl::MegaMoeA4W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t,
+                                                       MegaMoeImpl::E2M1_QUANT, MegaMoeImpl::COMBINE_NO_QUANT,
+                                                       false, false>;
+        using NativeNz = MegaMoeImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t,
+                                                      MegaMoeImpl::E2M1_QUANT, MegaMoeImpl::COMBINE_NO_QUANT,
+                                                      false, false>;
+        using Operator = std::conditional_t<A4W4Mode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4, NativeNd, NativeNz>;
+        Operator op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, timer);
@@ -76,8 +82,13 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
     // 按本次实际 BS 编译期特化；不改变 wave 预算、Dispatch/Combine 或共享专家策略。
-    if (is_a4w4) {
-        mega_moe_kernel<false, false, true><<<block_dim, ub_bytes, stream>>>(
+    if (is_a4w4 && tiling.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4) {
+        mega_moe_kernel<false, false, MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4><<<block_dim, ub_bytes, stream>>>(
+            context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+            shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+            workspace, timer, tiling, ffts_addr);
+    } else if (is_a4w4) {
+        mega_moe_kernel<false, false, MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
             workspace, timer, tiling, ffts_addr);

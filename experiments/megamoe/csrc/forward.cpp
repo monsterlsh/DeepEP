@@ -31,7 +31,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight_scales2, 4, "weight_scales2");
     const bool prequantized = x_scales.has_value();
     // A4W4 的预量化输入是 2 元素/字节打包的 uint8；A8W4 使用 FP8 E4M3。
-    const bool is_a4w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+    const bool is_a4w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
+                         tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
     const int64_t activation_elements_per_byte = is_a4w4 ? 2 : 1;
     const c10::ScalarType activation_dtype =
         prequantized ? (is_a4w4 ? torch::kUInt8 : c10::ScalarType::Float8_e4m3fn) : torch::kBFloat16;
@@ -89,9 +90,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
     TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
-    const bool plan_w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 ||
-                         tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
-                         tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+    const bool plan_w4 = is_a4w4 || tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4;
     TORCH_CHECK(x.device() == workspace_.device() && bs == tiling_.bs && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
                     is_w4 == plan_w4,
@@ -116,7 +115,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
             TORCH_CHECK(tensor->device() == x.device(), "shared tensors must be on the same device as x");
         }
         TORCH_CHECK(shared_weight1->scalar_type() == torch::kUInt8 && shared_weight2->scalar_type() == torch::kUInt8,
-                    "shared weights must use packed E2M1 uint8 NZ storage");
+                    "shared weights must use packed E2M1 uint8 storage");
         TORCH_CHECK(shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu,
                     "shared weight scales must be FP8 E8M0");

@@ -46,6 +46,7 @@ def parse_args(argv=None):
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
     parser.add_argument("--input", choices=("fp8", "fp4", "bf16"), default="fp8")
     parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
+    parser.add_argument("--a4w4-method", choices=("nz", "nd"), default="nz")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
@@ -106,6 +107,8 @@ def make_plan(args):
         raise ValueError("Invalid timeout or --parse-timer with --no-timer")
     if (args.input == "fp4" and args.mma_type != "fp4xfp4") or (args.input == "fp8" and args.mma_type != "fp8xfp4"):
         raise ValueError("--input fp4 requires --mma-type fp4xfp4, --input fp8 requires fp8xfp4")
+    if args.a4w4_method == "nd" and args.mma_type != "fp4xfp4":
+        raise ValueError("--a4w4-method nd requires --mma-type fp4xfp4")
     user, auth = os.environ.get("REMOTE_USER", getpass.getuser()), os.environ.get("SSH_AUTH", "key")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user) or auth not in {"key", "password"}:
         raise ValueError("Invalid REMOTE_USER or SSH_AUTH (key/password)")
@@ -132,6 +135,7 @@ def make_plan(args):
         config=config,
         input=args.input,
         mma_type=args.mma_type,
+        a4w4_method=args.a4w4_method,
         routing=args.routing,
         mode=args.mode,
         timer=not args.no_timer,

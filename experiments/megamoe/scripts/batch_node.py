@@ -86,6 +86,8 @@ def benchmark_command(plan, run_dir, rank, bs):
         plan["input"],
         "--mma-type",
         plan["mma_type"],
+        "--a4w4-method",
+        plan["a4w4_method"],
         "--routing",
         plan["routing"],
         "--output-dir",
