@@ -85,6 +85,8 @@ class Tensor:
 
     def add_(self, other):
         self.data += other.data
+        if hasattr(self, "nz_storage"):
+            self.nz_storage[:] = self.data.reshape(self.nz_storage.swapaxes(1, 2).shape).swapaxes(1, 2)
         self._version += 1
         return self
 
@@ -113,14 +115,28 @@ def quantized_backend(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
 
-    def format_cast(t, acl_format, *, customize_dtype, input_dtype):
-        # 检查实际传入的协议，不能把所有 format_cast 参数都静默忽略。
-        assert t.dtype == "uint8" and acl_format == 29
-        assert customize_dtype == "float8_e4m3fn" and input_dtype == "float4_e2m1fn_x2"
-        events.append(("format_cast", t))
-        t = Tensor(t.data.copy(), t.dtype, t.device)
-        t.npu_format = 50  # FP4 打包成 uint8 后，输出码与请求的29不同。
-        return t
+    def format_cast(t, acl_format, *, customize_dtype=None, input_dtype=None):
+        assert t.dtype == "uint8"
+        events.append(("format_cast", t, acl_format))
+        if acl_format == 2:
+            assert customize_dtype is None and input_dtype is None
+            nd = t.nz_storage.swapaxes(1, 2).reshape(t.shape)
+            return Tensor(nd.copy(), t.dtype, t.device)
+
+        assert acl_format == 29
+        if input_dtype is None:
+            assert customize_dtype is None
+            c0_bytes, output_format = 32, 29
+        else:
+            assert customize_dtype == "float8_e4m3fn" and input_dtype == "float4_e2m1fn_x2"
+            c0_bytes, output_format = 16, 50
+        experts, rows, width = t.shape
+        result = Tensor(t.data.copy(), t.dtype, t.device)
+        result.npu_format = output_format
+        # Tensor indexes logical ND values. CATLASS accesses the underlying NZ bytes directly.
+        blocks = t.data.reshape(experts, rows, width // c0_bytes, c0_bytes)
+        result.nz_storage = blocks.swapaxes(1, 2).copy()
+        return result
 
     monkeypatch.setitem(
         sys.modules,
@@ -157,6 +173,7 @@ def quantized_backend(monkeypatch):
     class Plan:
         def __init__(self, example, *args):
             self.bs, self.workspace_bytes = example.shape[0], 4096
+            self.example, self.args = example, args
             events.append(("prepare", self.bs))
 
         def forward(self, *args):
@@ -172,6 +189,7 @@ def quantized_backend(monkeypatch):
         timer_enabled=True,
         timer_numel=64,
         small_batch_max_tokens=256,
+        a4w4_enabled=True,
     )
     monkeypatch.setattr(api, "_extension", lambda: ext)
     buffer = api.SymmBuffer(Group(), 4, 17, 2, 1024, 256)

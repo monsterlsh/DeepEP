@@ -21,9 +21,15 @@ namespace {
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
+// A4W4 的激活按 2 元素/字节打包，token 记录与 UB 拷贝预算按字节数折算。
+uint32_t ActivationElementsPerByte(const MegaMoeTilingData& t)
+{
+    return t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ? 2U : 1U;
+}
+
 uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
-    const uint32_t token = AlignUp(t.h, uint32_t{256});
+    const uint32_t token = AlignUp(t.h / ActivationElementsPerByte(t), uint32_t{256});
     const uint32_t scale = AlignUp(CeilDiv(t.h, uint32_t{32}), uint32_t{32});
     return token + scale;
 }
@@ -110,16 +116,14 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     uint64_t count = static_cast<uint64_t>(t.moeExpertPerRank) *
                      (wave_slots + wave_slots + static_cast<uint64_t>(MegaMoeImpl::INT_CACHELINE) * t.aicNum);
     const bool is_w4 = t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 ||
-                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
-                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4;
     if (is_w4 || (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE && t.combineQuantMode == MegaMoeImpl::COMBINE_NO_QUANT)) {
         // Pairwise GMM2/combine publishes one sequence per AIC.
         count += static_cast<uint64_t>(t.aicNum) * MegaMoeImpl::INT_CACHELINE;
     }
-    if (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE && (t.combineQuantMode != MegaMoeImpl::COMBINE_NO_QUANT ||
-                                                     t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4)) {
-        // Match WorkspaceInfo: the atomic A8W4 path owns one counter per M-group,
-        // while quantized Combine retains one ready slot per AIC.
+    if (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE &&
+        (t.combineQuantMode != MegaMoeImpl::COMBINE_NO_QUANT || is_w4)) {
+        // Match WorkspaceInfo: token-row Combine owns one ready counter per M group.
         const uint64_t ready_slots_per_expert = t.combineQuantMode == MegaMoeImpl::COMBINE_NO_QUANT
                                                     ? wave_slots
                                                     : static_cast<uint64_t>(t.aicNum) * MegaMoeImpl::INT_CACHELINE;
@@ -144,7 +148,8 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
         static_cast<uint32_t>(CeilDiv(HostFlagElements(t), static_cast<uint64_t>(t.blockAivNum)));
     const uint32_t reset_count = std::min(reset_per_core, static_cast<uint32_t>(DISPATCH_RESET_BATCH));
     const uint32_t reset_bytes = AlignUp(reset_count, uint32_t{MegaMoeImpl::INT32_PER_256B}) * 4U;
-    const uint32_t quant_out = AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U);
+    const uint32_t quant_out =
+        AlignUp(t.h / ActivationElementsPerByte(t), 256U) + AlignUp(CeilDiv(t.h, 32U), 32U);
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto sharedPolicy = MegaMoeImpl::SelectSharedExpertPolicy(
         t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, t.sharedExpertNum, t.bs);
@@ -208,7 +213,7 @@ void SetUnpermuteConfigs(MegaMoeTilingData& t, uint32_t ub)
 }
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
-                             int64_t world, int64_t max_tokens, bool is_a8w4, int64_t shared_experts,
+                             int64_t world, int64_t max_tokens, uint8_t grouped_matmul_mode, int64_t shared_experts,
                              const PlatformInfo& p)
 {
     MegaMoeTilingData t{};
@@ -225,7 +230,8 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.blockAivNum = p.aiv;
     t.combineQuantMode = MegaMoeImpl::COMBINE_NO_QUANT;
     t.clampLimit = std::numeric_limits<float>::max();
-    t.groupedMatmulMode = is_a8w4 ? MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 : MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
+    t.groupedMatmulMode = grouped_matmul_mode;
+    const bool is_a8w4 = grouped_matmul_mode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4;
     t.topoType = MegaMoeImpl::TOPO_TYPE_MTE;
     t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
     t.combineSyncSlotCountPerExpert = 0;
@@ -279,24 +285,33 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 }
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
-           int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
-           uint64_t symmetric_address, int64_t symmetric_bytes)
+           int64_t max_tokens, bool is_a8w4, bool is_a4w4, int64_t shared_experts, int64_t ranks_per_node,
+           uint64_t ffts, uint64_t symmetric_address, int64_t symmetric_bytes)
     : ffts_(ffts)
 {
     CheckTensor(example, 2, "plan input");
+    TORCH_CHECK(!(is_a8w4 && is_a4w4), "Plan cannot enable A8W4 and A4W4 at the same time");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens && max_tokens <= 65536,
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                 "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
-    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
-                "Plan shared experts require W4A8, with count in [0,8]");
+    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || is_a4w4 || shared_experts == 0),
+                "Plan shared experts require W4 (A8W4/A4W4) weights, with count in [0,8]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1));
+    // A4W4 的计划输入是 2 元素/字节打包的 uint8；tiling 与通信容量仍按逻辑 H 计算。
+    const int64_t logical_h = example.size(1) * (is_a4w4 ? 2 : 1);
+    const auto required = buffer_size(world, experts, max_tokens, topk, logical_h);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
-    tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, is_a8w4,
+    uint8_t mode = MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
+    if (is_a4w4) {
+        mode = MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4;
+    } else if (is_a8w4) {
+        mode = MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4;
+    }
+    tiling_ = MakeTiling(example.size(0), logical_h, intermediate * 2, topk, experts, world, max_tokens, mode,
                          shared_experts, platform_);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");

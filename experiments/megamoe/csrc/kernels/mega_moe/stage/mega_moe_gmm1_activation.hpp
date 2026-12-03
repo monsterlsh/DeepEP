@@ -232,6 +232,15 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
             WaitForVector();
         }
 
+        // WaitForVector queues the UB handoff on PIPE_FIX. A scalar timestamp
+        // must not start the measured MMAD while that handoff is still pending.
+        if (gmmAddrInfo.timer != nullptr && gmmAddrInfo.timer->Enabled()) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
+        AscendTimerTileScope tileTimer(gmmAddrInfo.timer,
+                                       IsShared ? AscendTimer::AIC_SHARED_GMM1 : AscendTimer::AIC_GMM1, mLoc, nLoc,
+                                       Get<M_VALUE>(actualShape), config.tileN);
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
             blockMmad, config, workSet.gmB, workSet.gmScaleB, workSet.gmBias, actualShape, nLoc, kLoc, gmBlockA,
             gmBlockScaleA, l0cOutUbFirst, l0cOutUbSecond, pingpongIdx);
@@ -243,6 +252,11 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         } else {
             NotifyVector();
             vecSetSyncCom = 1;
+        }
+
+        if (gmmAddrInfo.timer != nullptr && gmmAddrInfo.timer->Enabled()) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         }
     }
 }
@@ -620,7 +634,19 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
             NotifyCube(pingpongIdx);
             pingpongIdx = 1U - pingpongIdx;
         } else {
+            // 非交错路径只有一组 UB tile：这里等到的就是 AIC 的 MMAD 完成通知。
             WaitForCube();
+            if (gmmAddrInfo.timer != nullptr && gmmAddrInfo.timer->Enabled()) {
+                // WaitForCube 的等待挂在 V 流水上，标量不阻塞，这段等待会被计入后续 SwiGLU 段；
+                // 用 V→S 让标量等到 AIC 的 fixpipe 真正完成，仅计时路径付费。
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            }
+            using KernelConfig = typename Config::KernelConfig;
+            AscendTimerTileScope tileTimer(gmmAddrInfo.timer,
+                                           KernelConfig::IS_SHARED ? AscendTimer::AIV_SHARED_SWIGLU :
+                                                                     AscendTimer::AIV_SWIGLU,
+                                           mLoc, nLoc, Get<M_VALUE>(actualShape), config.tileN);
             Gmm1Aiv0EpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo, actualShape, mLoc,
                                                            nLoc);
             NotifyCube();
@@ -1103,20 +1129,22 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
                                                     void* persistentBlockMmadContext = nullptr,
                                                     bool allowWeightL2Bypass = false)
 {
-    if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-        gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
-        RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, true,
-                       Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
-            epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
-            gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
-            allowWeightL2Bypass);
-    } else {
-        RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
-                       Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
-            epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
-            gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
-            allowWeightL2Bypass);
+    if constexpr (Std::IsSame<QuantOutType, fp8_e4m3fn_t>::value) {
+        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+            RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType,
+                           true, Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved,
+                           IsWaveFlagGrained>(
+                epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
+                runtimeState.vecSetSyncCom, gmmConfig.blockJob, globalTokenStartIndex, expertIdx,
+                runtimeState.pingpongIdx, persistentBlockMmadContext, allowWeightL2Bypass);
+            return;
+        }
     }
+    RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
+                   Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
+        epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
+        gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
+        allowWeightL2Bypass);
 }
 
 // 原型：MegaMoe::UpdateSharedGlobalBuffer<GMM1>。构造一个共享专家的 GMM1 和 SwiGLU GM 视图。

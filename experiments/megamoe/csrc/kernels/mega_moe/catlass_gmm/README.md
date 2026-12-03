@@ -47,8 +47,8 @@ A8W4 使用独立 A 窗口、条件 K512 B 窗口及半块四缓冲；实际性�
 GMM2 写回行主序结果。共享专家的 A8W4 调用也复用此 kernel。
 
 通用 A8W8/A4W4 GMM 使用 `mega_moe_mx_matmul.hpp` 和 `block_mmad_mx.hpp` 的 CATLASS MX 流水。
-适配层保留 tensor-API slice 起始地址和父矩阵行距，支持 ND/NZ 权重、GM 输出及指定 AIV0 的 UB 输出。
-通用路径固定使用 K256 数据窗口及 K512 scale 窗口。
+适配层保留 tensor-API slice 起始地址和父矩阵行距，支持 GM 输出及指定 AIV0 的 UB 输出。
+A8W8 支持 ND/NZ 权重，L1 使用 K256 数据窗口及 K512 scale 窗口。A4W4 的路由和共享专家均读取连续 ND 权重，L1 使用 K512 数据窗口，L0 按 K256 分块，scale 窗口按剩余 L1 容量确定。
 所有 GMM 后端均使用 CATLASS。
 后处理位于 `../epilogue`。
 

@@ -28,8 +28,6 @@ using namespace AscendC;
 
 namespace GmmKernel {
 
-constexpr uint32_t L1_TILE_K = 256U;
-
 // 根据数据类型路径选择对应的 BlockMmad 实现。
 template <bool IsA8W4, typename C>
 struct BlockMmadSelector;
@@ -70,10 +68,40 @@ struct Config {
     using ElementMxScaleBType = ElementMxScaleB;
     using BiasType = float;
 
+    static constexpr bool IS_A4W4 =
+        Catlass::SizeOfBits<ElementA>::value == 4 && Catlass::SizeOfBits<ElementB>::value == 4;
+    static_assert(!IS_A4W4 || !IsWeightNZ, "Native FP4 weights must use ND storage");
+    static constexpr uint32_t MX_TILE_M = 256U;
+    static constexpr uint32_t MX_TILE_N = 256U;
+    static constexpr uint32_t MX_L1_STAGES = 2U;
+    static constexpr uint32_t MX_L1_K = IS_A4W4 ? 512U : 256U;
+    static constexpr uint32_t MX_L0_K = IS_A4W4 ? 256U : 128U;
+
+    // Fill the L1 space left by the two FP4 A/B stages with matching E8M0 scale groups.
+    static constexpr uint32_t MxScaleFactorK()
+    {
+        if constexpr (IS_A4W4) {
+            constexpr uint32_t operandBytes = MX_L1_STAGES * (MX_TILE_M + MX_TILE_N) * MX_L1_K / 2U;
+            constexpr uint32_t scaleBytes = MX_L1_STAGES * (MX_TILE_M * sizeof(ElementMxScaleA) +
+                                                            MX_TILE_N * sizeof(ElementMxScaleB)) *
+                                            (MX_L1_K / Catlass::MX_SCALE_GROUP_NUM);
+            constexpr uint32_t l1Bytes = Catlass::Arch::Ascend950::L1_SIZE;
+            static_assert(l1Bytes >= operandBytes + scaleBytes, "A4W4 ND tiles and scales must fit L1");
+            return (l1Bytes - operandBytes) / scaleBytes;
+        } else {
+            return 2U;
+        }
+    }
+    static constexpr uint32_t MX_SCALE_FACTOR_K = MxScaleFactorK();
+
     static constexpr uint32_t C0_SIZE_A = AuxGetC0Size<ElementA>();
     static constexpr uint32_t C0_SIZE_C = AuxGetC0Size<ElementC>();
     static constexpr uint32_t C0_SIZE_SCALE = 2U;
-    static constexpr uint32_t C0_SIZE_B = IsA8W4 ? 32U : AuxGetC0Size<ElementB>();
+    // W4A8's dequantizing prologue takes 16-byte C0. Native MX reads standard
+    // 32-byte nZ blocks; use the same element count as its CATLASS GM-to-L1 copy.
+    static constexpr uint32_t C0_SIZE_B =
+        IsA8W4 ? 32U : (IsWeightNZ ? Catlass::BYTE_PER_C0 * 8U / Catlass::SizeOfBits<ElementB>::value
+                                  : AuxGetC0Size<ElementB>());
     static constexpr uint32_t C0_SIZE_BIAS = AuxGetC0Size<BiasType>();
 
     using LayoutA = Te::NDExtLayoutPtn;
@@ -110,8 +138,7 @@ struct Config {
     static __aicore__ inline BlockMmadTilingConfig SelectBlockMmadTilingConfig(uint32_t, uint32_t, uint32_t tileM)
     {
         // A8W4 selects kaL1/kbL1 from the actual slice M/N inside the CATLASS blocks.
-        // Generic MX uses the source adapter's fixed K256 / scale-K512 plan.
-        return {tileM, L1_TILE_N, {L1_TILE_K, IsA8W4 ? 4096U : 512U}};
+        return {tileM, L1_TILE_N, {MX_L1_K, IsA8W4 ? 4096U : MX_L1_K * MX_SCALE_FACTOR_K}};
     }
 
     struct ProblemConfig {
@@ -240,7 +267,8 @@ __aicore__ inline void InitBlockMmad(MmadContext& context, const ProblemConfig& 
                                               tilingConfig.l1Params.kL1,
                                               tilingConfig.l1Params.scaleKL1};
     if (!context.initialized || context.initConfig != requestedConfig) {
-        typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, L0_TILE_K, 0};
+        using KernelConfig = typename ProblemConfig::KernelConfig;
+        typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, KernelConfig::MX_L0_K, 0};
         typename BlockMmad::ProblemShape matmulShape{config.m, config.n, config.k, 0};
         constexpr bool enableL0CPingPong = false;
         context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong);

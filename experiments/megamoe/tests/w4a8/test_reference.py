@@ -8,12 +8,16 @@ from deep_ep_experimental.megamoe.reference import (
     FP4,
     FP8_POSITIVE,
     bf16,
+    dequantize_fp4_input,
     dequantize_input,
     error_metrics,
     expert_forward,
+    fp4_encode,
     fp8_decode,
     fp8_encode,
     local_reference,
+    pack_fp4_codes,
+    quantize_fp4_input,
     quantize_input,
     unpack_weight,
 )
@@ -52,6 +56,41 @@ def test_fp4_nibble_and_scale_order():
     np.testing.assert_array_equal(result[:32:2], FP4)
     np.testing.assert_array_equal(result[1:32:2], FP4[::-1])
     np.testing.assert_array_equal(result[32:], result[:32] * 2)
+
+
+def test_fp4_input_block_scale_and_pack_roundtrip():
+    x = np.full((2, 64), 0.5, dtype=np.float32)
+    x[:, 32:] = 4.0
+    codes, scale = quantize_fp4_input(x)
+    np.testing.assert_array_equal(scale, [[124, 127], [124, 127]])
+    np.testing.assert_array_equal(dequantize_fp4_input(codes, scale), x)
+    packed = pack_fp4_codes(codes)
+    assert packed.shape == x.shape[:-1] + (x.shape[-1] // 2,)
+    np.testing.assert_array_equal(FP4[packed & 15], FP4[codes[..., ::2]])
+    np.testing.assert_array_equal(FP4[packed >> 4], FP4[codes[..., 1::2]])
+    codes, scale = quantize_fp4_input(np.zeros((1, 32), np.float32))
+    assert not codes.any() and not dequantize_fp4_input(codes, scale).any()
+
+
+def test_fp4_encode_nearest_even_and_saturation():
+    mid = (FP4[:7] + FP4[1:8]) / 2
+    expected = np.arange(7)
+    expected += expected % 2
+    np.testing.assert_array_equal(fp4_encode(mid), expected)
+    np.testing.assert_array_equal(fp4_encode([100, -100]), [7, 15])
+    with pytest.raises(ValueError):
+        fp4_encode(np.array([np.inf], np.float32))
+
+
+def test_fp4_precision_changes_intermediate_rounding_only():
+    rng = np.random.default_rng(11)
+    x = rng.normal(size=(4, 64)).astype(np.float32) * 0.2
+    w1 = rng.normal(size=(128, 64)).astype(np.float32) * 0.2
+    w2 = rng.normal(size=(64, 64)).astype(np.float32) * 0.2
+    fp8, fp4 = expert_forward(x, w1, w2, "fp8"), expert_forward(x, w1, w2, "fp4")
+    assert fp8.shape == fp4.shape == (4, 64)
+    assert not np.array_equal(fp8, fp4)
+    assert error_metrics(fp4, fp8)["relative_rmse"] > 1e-5
 
 
 def test_local_moe_decomposition_and_empty_expert():

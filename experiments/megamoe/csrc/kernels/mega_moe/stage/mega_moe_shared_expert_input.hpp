@@ -39,12 +39,12 @@ __aicore__ inline void PrepareSharedExpertInput(const AivJobContext& job, const 
         MXFP_MULTI_BASE_SIZE;
     uint32_t copyTokenScaleBytes = config.quantTokenAlignBytes + config.quantScaleAlignBytes;
 
-    GlobalTensor<ActivationType> srcGlobalTensor;
-    GlobalTensor<ActivationType> dataDstGlobalTensor;
+    GlobalTensor<uint8_t> srcGlobalTensor;
+    GlobalTensor<uint8_t> dataDstGlobalTensor;
     GlobalTensor<QuantScaleType> scaleDstGlobalTensor;
-    srcGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(params.peermemInfo.quantTokenScalePtr));
+    srcGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
     dataDstGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ ActivationType*>(params.workspaceInfo.sharedExpertInputDataPtr));
+        reinterpret_cast<__gm__ uint8_t*>(params.workspaceInfo.sharedExpertInputDataPtr));
     scaleDstGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ QuantScaleType*>(params.workspaceInfo.sharedExpertInputScalePtr));
 
@@ -55,7 +55,9 @@ __aicore__ inline void PrepareSharedExpertInput(const AivJobContext& job, const 
         uint64_t srcOffset = static_cast<uint64_t>(tokenIdx) * static_cast<uint64_t>(config.quantTokenScaleAlignBytes);
         bool useFirstBuffer = index % DOUBLE_BUFFER == 0;
         auto event = useFirstBuffer ? EVENT_ID0 : EVENT_ID1;
-        auto copyBuffer = useFirstBuffer ? scratch.copyBuffer0 : scratch.copyBuffer1;
+        // FP4 的通信记录按 nibble 打包，token/scale 的偏移必须按字节视图计算。
+        auto copyBuffer = (useFirstBuffer ? scratch.copyBuffer0 : scratch.copyBuffer1)
+                              .template ReinterpretCast<uint8_t>();
 
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
         DataCopy(copyBuffer, srcGlobalTensor[srcOffset], copyTokenScaleBytes);

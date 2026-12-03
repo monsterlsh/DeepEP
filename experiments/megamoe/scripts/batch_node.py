@@ -84,11 +84,15 @@ def benchmark_command(plan, run_dir, rank, bs):
         plan["mode"],
         "--input",
         plan["input"],
+        "--mma-type",
+        plan["mma_type"],
         "--routing",
         plan["routing"],
         "--output-dir",
         str(run_dir / f"bs_{bs}"),
     ]
+    if plan["mma_type"] == "fp4xfp4" and plan.get("a4w4_method") is not None:
+        command += ["--a4w4-method", plan["a4w4_method"]]
     if plan["mode"] == "accuracy":
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
     if plan["timer"]:
@@ -112,6 +116,8 @@ def golden_command(plan, run_dir, rank, bs):
         f"{rank * 8}-{rank * 8 + 7}",
         "--input",
         plan["input"],
+        "--mma-type",
+        plan["mma_type"],
         "--routing",
         plan["routing"],
         "--golden-dir",

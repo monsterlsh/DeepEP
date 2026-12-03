@@ -24,14 +24,17 @@ def token_indices(bs, check_tokens):
     return np.arange(bs) if check_tokens == 0 else np.unique(np.linspace(0, bs - 1, min(bs, check_tokens)).astype(int))
 
 
-def contract(config, world, bs, input_kind, routing, check_tokens):
+def contract(config, world, bs, input_kind, routing, check_tokens, mma_type="fp8xfp4"):
     from . import reference
     from .benchmark import inputs
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
-        raise ValueError("Invalid Golden input/routing")
+    allowed_inputs = ("bf16", "fp4") if mma_type == "fp4xfp4" else ("bf16", "fp8")
+    if input_kind not in allowed_inputs or routing not in ("balanced", "random", "skewed"):
+        raise ValueError(f"Invalid Golden input/routing for {mma_type}: {allowed_inputs}")
+    if mma_type not in ("fp8xfp4", "fp4xfp4"):
+        raise ValueError("Golden supports W4 plans only")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
@@ -43,6 +46,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         world=world,
         bs=bs,
         input=input_kind,
+        mma_type=mma_type,
         routing=routing,
         check_tokens=check_tokens,
         numerical_contract="ascend_post_gmm2_route_weight_v1",
@@ -122,13 +126,25 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     """Compute a node's source ranks together; bound dense weights by worker count."""
     import numpy as np
     from .benchmark import inputs
-    from .reference import bf16, dequantize_input, expert_forward, make_weights, quantize_input, unpack_weight
+    from .reference import (
+        bf16,
+        dequantize_fp4_input,
+        dequantize_input,
+        expert_forward,
+        make_weights,
+        quantize_fp4_input,
+        quantize_input,
+        unpack_weight,
+    )
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):
         raise ValueError("Need positive workers/chunk_tokens and distinct source ranks")
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
+    precision = "fp4" if spec.get("mma_type", "fp8xfp4") == "fp4xfp4" else "fp8"
+    quantize_activation = quantize_fp4_input if precision == "fp4" else quantize_input
+    dequantize_activation = dequantize_fp4_input if precision == "fp4" else dequantize_input
     local = model["num_experts"] // world
     selected = token_indices(bs, spec["check_tokens"])
     counts = np.zeros(model["num_experts"], dtype=np.int64)
@@ -137,7 +153,11 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
         counts += np.bincount(ids.ravel(), minlength=len(counts))
         if source in ranks:
-            sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
+            sources[source] = (
+                dequantize_activation(*quantize_activation(x[selected])),
+                ids[selected],
+                weights[selected],
+            )
         if source == 0 or (source + 1) % 8 == 0:
             print(f"[GOLDEN] BS={bs} input/counts source={source + 1}/{world}", flush=True)
     x = np.concatenate([sources[rank][0] for rank in ranks])
@@ -169,7 +189,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens
-            result[start:stop] = expert_forward(x[token[start:stop]], w1, w2)
+            result[start:stop] = expert_forward(x[token[start:stop]], w1, w2, precision)
         if route_weight is not None:
             result *= route_weight[:, None]
         return token, result
@@ -213,8 +233,9 @@ def prepare(
     check_tokens=0,
     workers=DEFAULT_WORKERS,
     chunk_tokens=256,
+    mma_type="fp8xfp4",
 ):
-    spec = contract(config, world, bs, input_kind, routing, check_tokens)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, mma_type)
     missing = []
     for rank in ranks:
         if cache_path(directory, spec, rank).exists():
@@ -270,7 +291,8 @@ def main():
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8", "fp4"), default="bf16")
+    parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -302,6 +324,7 @@ def main():
             check_tokens=args.check_tokens,
             workers=args.workers,
             chunk_tokens=args.chunk_tokens,
+            mma_type=args.mma_type,
         )
 
 

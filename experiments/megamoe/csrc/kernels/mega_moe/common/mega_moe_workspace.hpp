@@ -79,8 +79,12 @@ private:
                                                                        tilingData->mGroupsPerWave * L1_TILE_M_256
                                                                  : tilingData->maxOutputSize;
         workspaceSize = 0;
+        const bool isA4W4 = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4;
+        const int64_t dispatchElementsPerByte = isA4W4 ? 2 : 1;
+        const int64_t activationElementsPerByte = dispatchElementsPerByte;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h, ALIGN_512);
+        workspaceSize +=
+            Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h / dispatchElementsPerByte, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
@@ -97,8 +101,9 @@ private:
         }
 
         activationQuantDataPtr = base + workspaceSize;
-        workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(
+            SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF / activationElementsPerByte,
+            ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
@@ -143,16 +148,13 @@ private:
         // 每个 AIC 的就绪序列与前面的 flag 连续存放，使 ResetFlagList 能用同一次 MTE reset 清理；
         // 每个序列独占一个 64B cache line。
         // W4 GMM1 activation 始终使用该序号；采用 tile Combine 的非量化路径也复用它。
-        bool isW4Mode = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-                        tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-                        tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ;
+        const bool isW4Mode = isA4W4 || tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
         if (isW4Mode || (tilingData->topoType == TOPO_TYPE_MTE && tilingData->combineQuantMode == COMBINE_NO_QUANT)) {
             flagGmmToEpiloguePtr = base + workspaceSize;
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
 
-        if (tilingData->topoType == TOPO_TYPE_MTE && (tilingData->combineQuantMode != COMBINE_NO_QUANT ||
-                                                      tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4)) {
+        if (useMteWaveCombine && (tilingData->combineQuantMode != COMBINE_NO_QUANT || isW4Mode)) {
             // A8W4 非量化 Combine：每个 slice 按首 M-group 独占一个 64B 计数槽。
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区仍位于连续 flag reset 范围内，每次算子调用统一清零；量化路径布局不变。
@@ -215,8 +217,7 @@ private:
         gmm2MmadResPtr = nullptr;
         bool activationOverwritesDispatchCumsum =
             tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-            (tilingData->topoType == TOPO_TYPE_MTE && (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-                                                       tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ));
+            (useMteWaveCombine && isA4W4);
         if (activationOverwritesDispatchCumsum) {
             // cumsumInfo：逐核备份 cumsum 状态，每核 moeExpertPerRank × epWorldSize 个 int32。
             cumsumInfoPtr = base + workspaceSize;
@@ -237,11 +238,7 @@ private:
             workspaceSize += SIZE_BF_16 * payloadRows * tilingData->hiddenDim;
         }
         // gmm2MmadRes：GMM2 matmul 输出，布局为 maxOutputSize × h 个 BF16；
-        // A8W4 GMM1、A4W4 混合路径、A4W4_NZ 和 Combine 量化路径需要该区域。
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ ||
-            tilingData->combineQuantMode != COMBINE_NO_QUANT || tilingData->topoType == TOPO_TYPE_URMA ||
+        if (isW4Mode || tilingData->combineQuantMode != COMBINE_NO_QUANT || tilingData->topoType == TOPO_TYPE_URMA ||
             useMteWaveCombine) {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
