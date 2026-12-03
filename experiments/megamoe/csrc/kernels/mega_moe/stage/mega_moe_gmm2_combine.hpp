@@ -1075,14 +1075,17 @@ __aicore__ inline void RunGmm2ByMode(const GmmExecutionConfig& gmmConfig, const 
                     TopkWeightsPrefetch, IsShared, false, IsWaveFlagGrained, NotifyCombineTileReady>(
             problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob,
             static_cast<uint32_t>(Get<M_VALUE>(problemShape)), 0U, params, gmTileSequence);
-    } else if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-               gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
-        RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true,
-                       false, Gmm1TileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained,
-                       NotifyCombineTileReady>(problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
-                                               gmmConfig.blockJob, persistentBlockMmadContext, allowWeightL2Bypass,
-                                               rowOffsetInExpert, params, gmTileSequence);
     } else {
+        if constexpr (!EnableA4W4) {
+            if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+                RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType,
+                               QuantScaleType, true, false, Gmm1TileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved,
+                               IsWaveFlagGrained, NotifyCombineTileReady>(
+                    problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob,
+                    persistentBlockMmadContext, allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+                return;
+            }
+        }
         RunGmm2Generic<CombineMode, GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false,
                        false, Gmm1TileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained,
                        NotifyCombineTileReady>(problemShape, gmmAddrInfo, runtimeState.startBlockIdx,

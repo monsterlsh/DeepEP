@@ -121,7 +121,7 @@ def main():
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8", "fp4"), default="bf16")
     parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
-    parser.add_argument("--a4w4-method", choices=("nz", "nd"), default="nz")
+    parser.add_argument("--a4w4-method", choices=("nd",), help="A4W4 always uses packed ND weights")
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),
@@ -174,7 +174,6 @@ def run(args, config, group):
             args.mode,
             args.input,
             args.mma_type,
-            args.a4w4_method,
             args.routing,
             args.timer,
             args.timer_ranks,
@@ -215,7 +214,7 @@ def run(args, config, group):
         config=config,
         input=args.input,
         mma_type=args.mma_type,
-        a4w4_method=args.a4w4_method if args.mma_type == "fp4xfp4" else None,
+        a4w4_method="nd" if args.mma_type == "fp4xfp4" else None,
         mode=args.mode,
         routing=args.routing,
         ep_size=world,
@@ -231,12 +230,11 @@ def run(args, config, group):
     )
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     model = config["model"]
-    weight_options = dict(mma_type=args.mma_type, a4w4_method=args.a4w4_method)
     buffer = SymmBuffer(
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
-        **weight_options,
+        mma_type=args.mma_type,
         **model,
     )
 
@@ -249,13 +247,13 @@ def run(args, config, group):
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw), **weight_options)
+    prepared = transform_weights_for_mega_moe(*map(device_pair, raw), mma_type=args.mma_type)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
             model["num_shared_experts"], model["hidden"], model["intermediate_hidden"], config["seed"] + 100000
         )
-        shared = transform_weights_for_mega_moe(*map(device_pair, shared_raw), shared=True, **weight_options)
+        shared = transform_weights_for_mega_moe(*map(device_pair, shared_raw), shared=True, mma_type=args.mma_type)
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
         case = rank_dir / f"bs_{bs}"

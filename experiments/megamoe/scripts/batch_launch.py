@@ -46,7 +46,7 @@ def parse_args(argv=None):
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
     parser.add_argument("--input", choices=("fp8", "fp4", "bf16"), default="fp8")
     parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
-    parser.add_argument("--a4w4-method", choices=("nz", "nd"), default="nz")
+    parser.add_argument("--a4w4-method", choices=("nd",), help="A4W4 always uses packed ND weights")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
@@ -135,7 +135,7 @@ def make_plan(args):
         config=config,
         input=args.input,
         mma_type=args.mma_type,
-        a4w4_method=args.a4w4_method,
+        a4w4_method="nd" if args.mma_type == "fp4xfp4" else None,
         routing=args.routing,
         mode=args.mode,
         timer=not args.no_timer,

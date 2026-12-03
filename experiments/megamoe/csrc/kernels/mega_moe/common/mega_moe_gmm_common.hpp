@@ -68,18 +68,19 @@ struct Config {
     using ElementMxScaleBType = ElementMxScaleB;
     using BiasType = float;
 
-    static constexpr bool IS_A4W4_ND = !IsA8W4 && !IsWeightNZ && Catlass::SizeOfBits<ElementA>::value == 4 &&
-                                       Catlass::SizeOfBits<ElementB>::value == 4;
+    static constexpr bool IS_A4W4 =
+        Catlass::SizeOfBits<ElementA>::value == 4 && Catlass::SizeOfBits<ElementB>::value == 4;
+    static_assert(!IS_A4W4 || !IsWeightNZ, "Native FP4 weights must use ND storage");
     static constexpr uint32_t MX_TILE_M = 256U;
     static constexpr uint32_t MX_TILE_N = 256U;
     static constexpr uint32_t MX_L1_STAGES = 2U;
-    static constexpr uint32_t MX_L1_K = IS_A4W4_ND ? 512U : 256U;
-    static constexpr uint32_t MX_L0_K = IS_A4W4_ND ? 256U : 128U;
+    static constexpr uint32_t MX_L1_K = IS_A4W4 ? 512U : 256U;
+    static constexpr uint32_t MX_L0_K = IS_A4W4 ? 256U : 128U;
 
     // Fill the L1 space left by the two FP4 A/B stages with matching E8M0 scale groups.
     static constexpr uint32_t MxScaleFactorK()
     {
-        if constexpr (IS_A4W4_ND) {
+        if constexpr (IS_A4W4) {
             constexpr uint32_t operandBytes = MX_L1_STAGES * (MX_TILE_M + MX_TILE_N) * MX_L1_K / 2U;
             constexpr uint32_t scaleBytes = MX_L1_STAGES * (MX_TILE_M * sizeof(ElementMxScaleA) +
                                                             MX_TILE_N * sizeof(ElementMxScaleB)) *

@@ -24,10 +24,7 @@ constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 // A4W4 的激活按 2 元素/字节打包，token 记录与 UB 拷贝预算按字节数折算。
 uint32_t ActivationElementsPerByte(const MegaMoeTilingData& t)
 {
-    return (t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
-            t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ)
-               ? 2U
-               : 1U;
+    return t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ? 2U : 1U;
 }
 
 uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
@@ -119,16 +116,13 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     uint64_t count = static_cast<uint64_t>(t.moeExpertPerRank) *
                      (wave_slots + wave_slots + static_cast<uint64_t>(MegaMoeImpl::INT_CACHELINE) * t.aicNum);
     const bool is_w4 = t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 ||
-                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
-                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+                       t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4;
     if (is_w4 || (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE && t.combineQuantMode == MegaMoeImpl::COMBINE_NO_QUANT)) {
         // Pairwise GMM2/combine publishes one sequence per AIC.
         count += static_cast<uint64_t>(t.aicNum) * MegaMoeImpl::INT_CACHELINE;
     }
     if (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE &&
-        (t.combineQuantMode != MegaMoeImpl::COMBINE_NO_QUANT ||
-         t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 ||
-         t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4)) {
+        (t.combineQuantMode != MegaMoeImpl::COMBINE_NO_QUANT || is_w4)) {
         // Match WorkspaceInfo: token-row Combine owns one ready counter per M group.
         const uint64_t ready_slots_per_expert = t.combineQuantMode == MegaMoeImpl::COMBINE_NO_QUANT
                                                     ? wave_slots
@@ -292,12 +286,11 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, bool is_a4w4, int64_t shared_experts, int64_t ranks_per_node,
-           uint64_t ffts, uint64_t symmetric_address, int64_t symmetric_bytes, bool use_a4w4_nd)
+           uint64_t ffts, uint64_t symmetric_address, int64_t symmetric_bytes)
     : ffts_(ffts)
 {
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(!(is_a8w4 && is_a4w4), "Plan cannot enable A8W4 and A4W4 at the same time");
-    TORCH_CHECK(!use_a4w4_nd || is_a4w4, "The ND A4W4 method requires an A4W4 plan");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens && max_tokens <= 65536,
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
@@ -314,7 +307,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     platform_ = GetPlatformInfo();
     uint8_t mode = MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
     if (is_a4w4) {
-        mode = use_a4w4_nd ? MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 : MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+        mode = MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4;
     } else if (is_a8w4) {
         mode = MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4;
     }

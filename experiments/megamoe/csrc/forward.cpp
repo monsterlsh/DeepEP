@@ -31,8 +31,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight_scales2, 4, "weight_scales2");
     const bool prequantized = x_scales.has_value();
     // A4W4 的预量化输入是 2 元素/字节打包的 uint8；A8W4 使用 FP8 E4M3。
-    const bool is_a4w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4 ||
-                         tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+    const bool is_a4w4 = tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4;
     const int64_t activation_elements_per_byte = is_a4w4 ? 2 : 1;
     const c10::ScalarType activation_dtype =
         prequantized ? (is_a4w4 ? torch::kUInt8 : c10::ScalarType::Float8_e4m3fn) : torch::kBFloat16;
@@ -48,7 +47,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32, "topk_ids must be int32");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32, "topk_weights must be float32");
-    // W4 计划（A8W4/A4W4）共用打包 E2M1 权重存储；区别只在激活量化类型。
+    // A8W4 与 A4W4 均用 uint8 存储打包 E2M1 权重，布局分别为 NZ 和 ND。
     const bool is_w4 = weight1.scalar_type() == torch::kUInt8;
     if (timer.has_value()) {
 #ifndef DEEPEP_MEGAMOE_TIMER

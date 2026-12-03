@@ -47,18 +47,18 @@ def fp8_fp4_mega_moe(
 `recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
-在测试或推理前从原始 ND 权重准备输入。A4W4 的 `transform_weights_for_mega_moe` 与 `SymmBuffer` 均传 `mma_type="fp4xfp4"`，使用相同的 `a4w4_method`。默认 `"nz"` 将每行连续的 64 个 FP4 元素放入 NZ 的 32 字节 C0。`"nd"` 保留连续的行优先打包数据 `[E,N,K/2]`，每字节存放相邻的两个 K 元素。GMM1 和 GMM2 均直接读取所选布局，scale 均为 E8M0。共享专家准备时再传 `shared=True`。
+在测试或推理前从原始 ND 权重准备输入。A4W4 的 `transform_weights_for_mega_moe` 与 `SymmBuffer` 均传 `mma_type="fp4xfp4"`。路由和共享专家的 GMM1、GMM2 均读取连续的行优先 ND 权重 `[E,N,K/2]`，每字节存放相邻的两个 FP4 值，scale 为 E8M0。准备共享专家时再传 `shared=True`。
 
 | 权重 | W4A8 / A4W4，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
 | --- | --- | --- | --- |
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |
 | GMM2 | `[L,H,I/2]` | `[L,H,I]` | `[L,H,I/64,2]` |
 
-原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 路由 GMM1 的 NZ 权重和 scale 保留两套布局，实际 B≤256 使用 `[gate128, up128]` 融合布局，B>256 使用 `[gate | up]` 配对布局。A4W4 的两条路径均使用 `[gate | up]`。GMM2 只保留一份。W8A8 的 FP8 权重保持原布局。
+原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 路由 GMM1 的 NZ 权重和 scale 保留两套布局，实际 B≤256 使用 `[gate128, up128]` 融合布局，B>256 使用 `[gate | up]` 配对布局。A4W4 的 GMM1 在所有 BS 下均使用 `[gate | up]`。GMM2 只保留一份。W8A8 的 FP8 权重保持原布局。
 
 请完整保留返回的 `w1`，不要解包重组、原地修改或单独搬运其中的张量。更新权重或更换设备时，从原始 ND 重新转换；已经过 CUDA 专用重排的权重不能直接传入。W4（W4A8/A4W4）共享专家将首维 L 换成 S，并传入 `shared=True`，共享 GMM1 使用 planar 布局。
 
-下面以 W4A8 为例，`SymmBuffer` 中的模型参数与测试 JSON 含义相同。各 rank 在设置本机 NPU 后建立通信组。A4W4 调用 `fp4_fp4_mega_moe`，buffer 的 `x` 为打包 uint8 `[B,H/2]`。A4W4 的 NZ 路径也兼容以前用默认参数准备的 W4A8 权重，buffer 会在执行流上转换布局，并复用具有相同版本的权重。
+下面以 W4A8 为例，`SymmBuffer` 中的模型参数与测试 JSON 含义相同。各 rank 在设置本机 NPU 后建立通信组。A4W4 调用 `fp4_fp4_mega_moe`，buffer 的 `x` 为打包 uint8 `[B,H/2]`。已有的完整 W4A8 权重对也可传给 A4W4，buffer 会在执行流上将其转换为 ND。
 
 ```python
 from deep_ep_experimental.megamoe import (
@@ -273,7 +273,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
 | `--input fp8\|fp4\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4。fp4 仅可与 `--mma-type fp4xfp4` 组合 |
 | `--mma-type fp8xfp4\|fp4xfp4` | 默认 fp8xfp4；fp4xfp4 为 A4W4（激活与权重均为 MXFP4） |
-| `--a4w4-method nz\|nd` | A4W4 两层矩阵乘法的权重布局，默认 nz。两种布局共用同一数值 Golden。比较端到端时延可对两组都传 `--mma-type fp4xfp4 --input bf16 --mode perf`，只切换此参数 |
+| `--a4w4-method nd` | 可选。选择 `--mma-type fp4xfp4` 即使用 ND |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |

@@ -51,7 +51,7 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, !Config::IS_A4W4_ND, Config::MX_SCALE_FACTOR_K, 1, false,
+    using Policy = Catlass::Gemm::MmadMx<Arch, !Config::IS_A4W4, Config::MX_SCALE_FACTOR_K, 1, false,
                                          Config::MX_L1_STAGES, Config::MX_L1_STAGES, 2, 2>;
     using L1 = tla::Shape<tla::Int<Config::MX_TILE_M>, tla::Int<Config::MX_TILE_N>, tla::Int<Config::MX_L1_K>>;
     using L0 = tla::Shape<tla::Int<Config::MX_TILE_M>, tla::Int<Config::MX_TILE_N>, tla::Int<Config::MX_L0_K>>;
@@ -84,7 +84,7 @@ public:
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
     __aicore__ inline ~CatlassMxMatmul()
     {
-        if constexpr (!Config::IS_A4W4_ND) {
+        if constexpr (!Config::IS_A4W4) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         }

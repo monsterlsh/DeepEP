@@ -12,7 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", choices=("fp8", "fp4", "bf16"), default="fp8")
     parser.add_argument("--mma-type", choices=("fp8xfp4", "fp4xfp4"), default="fp8xfp4")
-    parser.add_argument("--a4w4-method", choices=("nz", "nd"), default="nz")
+    parser.add_argument("--a4w4-method", choices=("nd",), help="A4W4 always uses packed ND weights")
     parser.add_argument("--timer-dir", type=Path, help="Optional separate trace, rank 0 only; use a new directory")
     args = parser.parse_args()
     if (args.input == "fp4" and args.mma_type != "fp4xfp4") or (args.input == "fp8" and args.mma_type != "fp8xfp4"):
@@ -39,7 +39,6 @@ def main():
             intermediate,
             ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
             mma_type=args.mma_type,
-            a4w4_method=args.a4w4_method,
         )
         if args.timer_dir is not None and not buffer.timer_enabled:
             raise RuntimeError("Example tracing requires DEEPEP_MEGAMOE_TIMER=ON")
@@ -49,7 +48,7 @@ def main():
             packed = torch.randint(0, 256, (local_experts, n, k // 2), dtype=torch.uint8).npu()
             scales = torch.full((local_experts, n, k // 64, 2), 120, dtype=torch.uint8).npu().view(torch.float8_e8m0fnu)
             raw.append((packed, scales))
-        w1, w2 = transform_weights_for_mega_moe(*raw, mma_type=args.mma_type, a4w4_method=args.a4w4_method)
+        w1, w2 = transform_weights_for_mega_moe(*raw, mma_type=args.mma_type)
         x = torch.randn((bs, h)).npu().to(torch.bfloat16)
         buffer.topk_idx.copy_((torch.arange(bs)[:, None] + torch.arange(topk)) % (world * local_experts))
         buffer.topk_weights.fill_(1 / topk)
