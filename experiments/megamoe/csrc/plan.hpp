@@ -53,6 +53,8 @@ public:
         c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
 
     void warmup_jit(uint32_t shared_mode = 0);
+    torch::Tensor clock_sample(bool reset) const;
+    torch::Tensor clock_wait(int64_t deadline) const;
     void release_urma_channels() noexcept;
 
     void enable_compute_replay();

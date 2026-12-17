@@ -52,6 +52,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
              py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
+        .def("_clock_sample", &Plan::clock_sample, py::arg("reset"))
+        .def("_clock_wait", &Plan::clock_wait, py::arg("deadline"))
         .def("release_urma_channels", &Plan::release_urma_channels)
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)

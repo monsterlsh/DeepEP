@@ -10,7 +10,7 @@ import ipaddress
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -43,11 +43,14 @@ def parse_args(argv=None):
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
+    parser.add_argument("--numerics", choices=("legacy", "deepgemm-a8w4"), help="Override the numerical preset")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
     parser.add_argument("--measure-timer", action="store_true", help="Measure timer-on/off kernel duration on all ranks")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=0, help="Calibrate MTE device clocks")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000, help="Lead time before rank-zero release")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -76,6 +79,10 @@ def parse_args(argv=None):
 
 
 def make_plan(args):
+    if not 1000 <= args.clock_align_lead_us <= 10_000_000:
+        raise ValueError("--clock-align-lead-us must be in [1000, 10000000]")
+    if args.clock_align and args.mode == "accuracy" and args.no_timer:
+        raise ValueError("--clock-align requires profiling or a timer trace")
     if args.measure_timer and args.mode != "perf":
         raise ValueError("--measure-timer requires --mode perf")
     root = args.shared_code.resolve(strict=True)
@@ -83,6 +90,10 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.numerics is not None:
+        config["numerics"] = args.numerics
+    if config.get("numerics", "legacy") not in ("legacy", "deepgemm-a8w4"):
+        raise ValueError("Unsupported NPU numerics. Use deep_ep_experimental.megamoe.golden for A4W4 CPU Golden")
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
@@ -113,7 +124,7 @@ def make_plan(args):
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
     for name in ("CONDA_BASE", "ASCEND_ENV"):
-        if not Path(environment[name]).is_absolute():
+        if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
@@ -125,6 +136,8 @@ def make_plan(args):
         mode=args.mode,
         timer=not args.no_timer,
         measure_timer=args.measure_timer,
+        clock_align=args.clock_align,
+        clock_align_lead_us=args.clock_align_lead_us,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
         skip_build=args.skip_build,
@@ -144,7 +157,7 @@ def remote_script(plan, run_dir, rank, stage, bs=None):
     q = shlex.quote
     command = '"$PYTHON" -I ' + shlex.join(
         [
-            str(Path(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
+            str(PurePosixPath(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
             stage,
             "--run-dir",
             str(run_dir),

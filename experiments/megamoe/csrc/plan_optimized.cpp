@@ -24,10 +24,12 @@ namespace {
 
 namespace optimized = MegaMoeOptimizedImpl;
 
+// Both currently launchable optimized plans use FP8 routed activations.
+constexpr uint32_t kRoutedElemsPerByte = 1U;
+
 uint32_t DispatchCopyBytes(const MegaMoeOptimizedTilingData& t)
 {
-    // The optimized communication record reserves 32 bytes for route weights.
-    return AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U) + 32U;
+    return optimized::MakeMxDispatchRecord(t.h, kRoutedElemsPerByte).quantTokenScaleAlignBytes;
 }
 
 void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, uint32_t ub)
@@ -95,7 +97,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         t, DispatchCopyBytes(t), platform.ub);
     if (is_a8w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
-                                   optimized::Aiv1AsyncEvents::CombineSlots);
+                                   optimized::Aiv1AsyncEvents::CombineSlots, kRoutedElemsPerByte);
     }
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
@@ -105,7 +107,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
 
 int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
-    const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, 1, true};
+    const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, kRoutedElemsPerByte};
     return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
 }
 

@@ -19,6 +19,8 @@
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
 #include "plan_quantized_buffers.hpp"
+#include "kernels/mega_moe/clock_align.hpp"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
 
 namespace deepep::megamoe {
 namespace {
@@ -35,7 +37,7 @@ int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t
                 "Invalid buffer shape");
     // The buffer outlives BS/weight-mode changes, so reserve the decode rail/count layout.
     const MegaMoeImpl::PeermemSizeParams params{
-        tokens, topk, hidden, experts, world, 2, 1, false, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
+        tokens, topk, hidden, experts, world, 2, 1, false, false, MegaMoeImpl::TOPO_TYPE_MTE};
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
                             2LL << 20);
 }
@@ -179,6 +181,30 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 }
 
 Plan::~Plan() = default;
+
+torch::Tensor Plan::clock_sample(bool reset) const
+{
+    static_assert(clock::kScratchBytes <= MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE);
+    TORCH_CHECK(!urma_plan_ && !local_buffer_.defined() && !compute_replay_ && context_.defined() &&
+                    tiling_.epWorldSize >= 2 && tiling_.epWorldSize <= clock::kMaxRanks,
+                "Clock calibration requires a live distributed MTE plan");
+    auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(context_.device() == stream.unwrap().device(), "Clock calibration device mismatch");
+    // Incomplete exchanges leave zero rows so all peers can fail collectively.
+    auto rows = torch::zeros({clock::kSamples, 4}, context_.options().dtype(torch::kInt64));
+    ep_clock_sample(stream.stream(), context_.data_ptr<uint8_t>(), rows.data_ptr<int64_t>(), reset);
+    return rows;
+}
+
+torch::Tensor Plan::clock_wait(int64_t deadline) const
+{
+    auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(context_.defined() && context_.device() == stream.unwrap().device() && deadline >= 0,
+                "Clock release requires a local MTE context and non-negative deadline");
+    auto stamps = torch::empty({2}, context_.options().dtype(torch::kInt64));
+    ep_clock_wait(stream.stream(), static_cast<uint64_t>(deadline), stamps.data_ptr<int64_t>());
+    return stamps;
+}
 
 void Plan::warmup_jit(uint32_t shared_mode)
 {

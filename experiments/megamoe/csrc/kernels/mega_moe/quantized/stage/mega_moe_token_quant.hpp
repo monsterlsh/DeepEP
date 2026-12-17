@@ -6,35 +6,19 @@
 
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../../mc2_common/quantize_functions.hpp"
+#include "../common/mega_moe_dispatch_record.hpp"
 #include "../common/mega_moe_utils.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
 
-struct QuantProcessConfig {
-    uint32_t quantTokenAlignBytes;
-    uint32_t quantScaleAlignBytes;
-    uint32_t quantTokenScaleAlignBytes;
-    uint32_t quantScaleNumAlignPerToken;
-};
-
-/*
- * 计算量化通信记录的对齐布局（普通与 wave 编排模板共用）。
- * 记录布局 = Align256(token 数据) + Align32(scale) + prefetch 时附加 Align32(topk 权重)，
- * 与 host CalcDispatchBufferConfig 的 copyBufferBytes 契约恒相等。
- */
 template <typename ActivationType, typename QuantScaleOutType, bool TopkWeightsPrefetch, uint32_t AElemsPerByte>
 __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHiddenDim, const Params& params)
 {
-    uint32_t quantScaleNumAlignPerToken = Ops::Base::CeilDiv(tokenHiddenDim, static_cast<uint32_t>(ALIGN_32));
-    uint32_t quantTokenAlignBytes =
-        Ops::Base::CeilAlign(tokenHiddenDim / AElemsPerByte, static_cast<uint32_t>(ALIGN_256)) * sizeof(ActivationType);
-    uint32_t quantScaleAlignBytes = Ops::Base::CeilAlign(
-        quantScaleNumAlignPerToken * static_cast<uint32_t>(sizeof(QuantScaleOutType)), static_cast<uint32_t>(ALIGN_32));
-    uint32_t quantTokenScaleAlignBytes = quantTokenAlignBytes + quantScaleAlignBytes + ALIGN_32;
-
-    return {quantTokenAlignBytes, quantScaleAlignBytes, quantTokenScaleAlignBytes, quantScaleNumAlignPerToken};
+    static_assert(sizeof(ActivationType) == 1 && sizeof(QuantScaleOutType) == 1);
+    static_assert(AElemsPerByte == 1U || AElemsPerByte == 2U);
+    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte);
 }
 
 template <typename ActivationType>

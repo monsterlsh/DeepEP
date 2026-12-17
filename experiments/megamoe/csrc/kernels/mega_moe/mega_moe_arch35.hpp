@@ -899,9 +899,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
-    if (decodeInputReady_) {
-        // Route published old+1. The public barrier below makes slot 0's
-        // matching epoch visible to every local count consumer.
+    if constexpr (g_coreType == AIV && ENABLE_A8W4) {
+        if (params_.tilingData->topoType == TOPO_TYPE_MTE &&
+            params_.tilingData->numMaxTokensPerRank > SHARED_DECODE_MAX_BS) {
+            MegaMoeCountEpoch::InvalidateInactiveCounts(aivJob_, params_, CalcMteExpertCountRankStride(moeExpertPerRank_));
+        }
+    }
+    if (decodeInputReady_ || UsePrefillCountEpoch(params_.tilingData)) {
+        // Decode has published old+1. AIV1 prefill publishes the advanced
+        // epoch after the local input barrier.
         AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
     }
 }
@@ -938,8 +944,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         ProcessSharedExpertGmm1(gmm1TileReadySequence);
     }
 
-    // Decode uses per-slot epoch/count readiness; prefill retains its rank handshake.
-    if (!decodeInputReady_) {
+    const bool prefillCountEpoch = UsePrefillCountEpoch(params_.tilingData);
+    if (!decodeInputReady_ && !prefillCountEpoch) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
     }
     if (sharedPolicy_.routeAiv1Only) {
@@ -951,11 +957,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                                                  sendMaskScratch_);
                 PipeBarrier<PIPE_ALL>();
                 timer_.End(AscendTimer::AIV_ROUTE_MASK);
-                timer_.Start(AscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
-                CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, routeJob,
-                                               aivCoreIdx_ - GetSubBlockIdx(),
-                                               params_.workspaceInfo.flagTopkValidIndexSyncPtr);
-                timer_.End(AscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+                if (!prefillCountEpoch) {
+                    timer_.Start(AscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+                    CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, routeJob,
+                                                   aivCoreIdx_ - GetSubBlockIdx(),
+                                                   params_.workspaceInfo.flagTopkValidIndexSyncPtr);
+                    timer_.End(AscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+                }
             }
         }
     } else if (!decodeInputReady_) {

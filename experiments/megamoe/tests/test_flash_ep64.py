@@ -17,6 +17,8 @@ from deep_ep_experimental.megamoe import api, backend as policy
     [
         (384, {}, "", "", True, "urma"),
         (448, {}, "auto", "dedicated", True, "urma"),
+        (384, {"num_shared_experts": 0}, "", "", True, "mte"),
+        (448, {"num_shared_experts": 0}, "auto", "dedicated", True, "mte"),
         (320, {}, "", "", True, "mte"),
         (384, {"variable_token_counts": True}, "", "", True, "mte"),
         (384, {"activation": "swiglu_soft_clamp"}, "", "", True, "mte"),
@@ -43,11 +45,60 @@ def test_flash_reserves_peer_queues_without_switching_compute_plan(
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", resource)
     runtime = Mock(wraps=api._MegaRuntime)
     monkeypatch.setattr(api, "_MegaRuntime", runtime)
-    buf = api.SymmBuffer(Group64(), experts, 4096, 6, 5120, 2304, num_shared_experts=1, **options)
+    buf = api.SymmBuffer(Group64(), experts, 4096, 6, 5120, 2304, **{"num_shared_experts": 1, **options})
     try:
         assert runtime.call_args.kwargs.get("backend", "mte") == expected
         for bs in (1, 256, 257, 1024, 1025, 4096):
             assert policy.select_call_backend(buf, bs) == "mte"
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("shared", [0, 1], ids=["A8W4-S0", "A8W4-A8W8"])
+def test_a8w4_shared_plan_and_forward_arguments(backend, monkeypatch, shared):
+    """Check the public API up to the native launch, including plan reuse across BS changes."""
+    plan = backend.ext.Plan
+    original = plan.forward
+    monkeypatch.setattr(plan, "optimized_available", True, raising=False)
+    plans = Mock(wraps=plan)
+    monkeypatch.setattr(backend.ext, "Plan", plans)
+    launches = []
+
+    def capture(self, *args):
+        launches.append(args)
+        return original(self, *args[:-2])
+
+    monkeypatch.setattr(plan, "forward", capture)
+    buf = api.SymmBuffer(
+        backend.dist.ProcessGroup(), 4, 1025, 2, 1024, 256, num_shared_experts=shared, route_weight_before_quant=True
+    )
+    try:
+        raw = weights()
+        for w, _ in raw:
+            w.npu_format = 2
+        routed = api.transform_weights_for_mega_moe(*raw, layout="tiled")
+        fp8 = [
+            (Tensor(np.ones((1, n, k)), "float8_e4m3fn"), Tensor(np.full((1, n, k // 64, 2), 127), "float8_e8m0fnu"))
+            for n, k in ((512, 1024), (1024, 256))
+        ]
+        w1, w2 = api.transform_weights_for_mega_moe(*fp8, shared=True)
+        kwargs = dict(shared_l1_weights=w1, shared_l2_weights=w2)
+        for bs in (256, 257, 1, 1024, 1025, 256):
+            y = Tensor(np.zeros((bs, buf.hidden)), "bfloat16")
+            api.fp8_fp4_mega_moe(y, *routed, buf, activation_clamp=10, **(kwargs if shared else {}))
+            args = launches[-1]
+            assert args[0].shape == (bs, buf.hidden) and args[0].dtype == "float8_e4m3fn"
+            assert args[4].dtype == args[5].dtype == "uint8"
+            assert args[9:13] == ((w1[0], w2[0], w1[1], w2[1]) if shared else (None,) * 4)
+            assert args[13] is y and args[-2:] == (True, 10.0)
+        assert len(launches) == 6
+        assert plans.call_count == 5
+        for call in plans.call_args_list:
+            assert call.args[6:8] == (True, shared)  # is_a8w4, shared_experts
+            assert call.args[13] is True  # route_weight_before_quant
+        with pytest.raises(ValueError, match="Shared expert count"):
+            api.fp8_fp4_mega_moe(y, *routed, buf, activation_clamp=10, **({} if shared else kwargs))
+        assert len(launches) == 6
     finally:
         buf.destroy()
 
@@ -86,3 +137,31 @@ def test_flash_resident_ub_budget():
         pytest.skip("C++17 compiler is required")
     source = Path(__file__).with_name("flash_ub_test.cpp")
     subprocess.run([compiler, "-std=c++17", "-fsyntax-only", str(source)], check=True)
+
+
+def test_flash_count_policy_and_window_reuse(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if not compiler:
+        pytest.skip("C++17 compiler is required")
+    # Compile the real tiling structs and window constructors without the Ascend SDK.
+    tiling = tmp_path / "kernel_tiling/kernel_tiling.h"
+    tiling.parent.mkdir()
+    tiling.touch()
+    math = tmp_path / "op_common/op_host/util/math_util.h"
+    math.parent.mkdir(parents=True)
+    math.write_text(
+        """#pragma once
+namespace Ops::Base {
+template<class T> constexpr T CeilDiv(T a, T b) { return (a + b - 1) / b; }
+template<class T> constexpr T CeilAlign(T a, T b) { return CeilDiv(a, b) * b; }
+}
+"""
+    )
+    source = Path(__file__).with_name("flash_count_test.cpp")
+    output = tmp_path / "flash_count_test"
+    subprocess.run(
+        [compiler, "-std=c++17", f"-I{tmp_path}", f"-I{source.parents[1] / 'csrc'}", str(source), "-o", str(output)],
+        check=True,
+        timeout=90,
+    )
+    subprocess.run([str(output)], check=True, timeout=30)

@@ -14,13 +14,32 @@ from .timer.w4a8.__main__ import parse_ranks
 from .performance import aligned_forward, alignment_config, collect_profile, summarize_rounds
 
 
-def load_config(name, bs_values=None):
+NUMERICS = ("legacy", "deepgemm-a8w4", "deepgemm-a4w4")
+
+
+def numerical_settings(config):
+    """Resolve a single preset for the CPU oracle, kernel arguments and reports."""
+    preset = config.get("numerics", "legacy")
+    if preset not in NUMERICS:
+        raise ValueError(f"Unknown MegaMoE numerics: {preset}")
+    pre = preset != "legacy"
+    if pre and config["model"]["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
+        raise ValueError("DeepGEMM requires A8W8 shared experts")
+    return dict(
+        numerical_contract=(preset.replace("-", "_") + "_pre_quant_v1" if pre else "ascend_post_gmm2_route_weight_v1"),
+        routed_mode="a4w4" if preset == "deepgemm-a4w4" else "a8w4",
+        route_weight_before_quant=pre,
+        activation_clamp=10.0 if pre else None,
+    )
+
+
+def load_config(name, bs_values=None, *, numerics=None):
     path = Path(name)
     if not path.is_file():
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    supported = required | {"alignment", "shared_weight_bits"}
+    supported = required | {"alignment", "shared_weight_bits", "numerics"}
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     config.setdefault("shared_weight_bits", 8)
@@ -28,6 +47,9 @@ def load_config(name, bs_values=None):
         raise ValueError("shared_weight_bits must be 4 or 8")
     if set(config["model"]) != {"hidden", "intermediate_hidden", "num_experts", "num_topk", "num_shared_experts"}:
         raise ValueError("Model must specify H, intermediate width, global experts, top-k and shared experts")
+    if numerics is not None:
+        config["numerics"] = numerics
+    numerical_settings(config)
     if bs_values is not None:
         config["bs_values"] = [int(part) for part in bs_values.split(",")]
     batches = config["bs_values"]
@@ -104,6 +126,7 @@ def accuracy(
         checked_token_count=len(selected),
         total_tokens=bs,
         check_tokens=check_tokens,
+        numerical_contract=spec["numerical_contract"],
         golden_path=str(cache_path(golden_dir, spec, rank)),
         counts_equal=bool(np.array_equal(counts.cpu().numpy(), expected_local)),
         policy="cpu_mixed_error",
@@ -120,7 +143,8 @@ def accuracy(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
-    parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
+    parser.add_argument("--bs-values", help="Override BS list, e.g. 96,4096")
+    parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset (A4W4 is CPU Golden only)")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument(
@@ -132,6 +156,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True, help="New run directory; must not already exist")
     parser.add_argument("--timer", action="store_true", help="One separate instrumented call per case")
     parser.add_argument("--measure-timer", action="store_true", help="Profile all ranks in paired timer-off/on blocks")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=0, help="Calibrate MTE device clocks")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--timer-ranks", type=parse_ranks, help="Default: global ranks 0..min(7,EP-1)")
     parser.add_argument("--check-tokens", type=int, default=0, help="Accuracy samples per rank; default 0 checks all")
     parser.add_argument(
@@ -139,9 +165,15 @@ def main():
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
     args = parser.parse_args()
+    if not 1000 <= args.clock_align_lead_us <= 10_000_000:
+        parser.error("--clock-align-lead-us must be in [1000, 10000000]")
+    if args.clock_align and args.mode == "accuracy" and not args.timer:
+        parser.error("--clock-align requires profiling or a timer trace")
     if args.measure_timer and args.mode != "perf":
         parser.error("--measure-timer requires --mode perf")
-    config = load_config(args.config, args.bs_values)
+    config = load_config(args.config, args.bs_values, numerics=args.numerics)
+    if config.get("numerics") == "deepgemm-a4w4":
+        parser.error("A4W4 is CPU Golden only. Use deep_ep_experimental.megamoe.golden")
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -161,9 +193,13 @@ def main():
 
 
 def run(args, config, group):
+    numerics = numerical_settings(config)
+    if numerics["routed_mode"] == "a4w4":
+        raise ValueError("DeepEP has no native A4W4 forward yet")
     import torch
     from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
-    from .reference import make_weights, quantize_input
+    from .backend import select_call_backend
+    from .reference import make_weights, quantize_deepgemm, quantize_input
     from .validation import collective_check
 
     rank, world = group.rank(), group.size()
@@ -179,6 +215,8 @@ def run(args, config, group):
             args.timer,
             args.timer_ranks,
             args.measure_timer,
+            args.clock_align,
+            args.clock_align_lead_us,
             args.check_tokens,
             args.relative_rmse,
         ),
@@ -208,6 +246,8 @@ def run(args, config, group):
     errors = group.all_gather(output_error, "output directory")
     if any(errors):
         raise RuntimeError(f"Output creation failed; choose a new output directory: {errors}")
+    model = config["model"]
+    shared_mode = "a8w8" if config["shared_weight_bits"] == 8 else "a8w4"
     manifest = dict(
         config=config,
         input=args.input,
@@ -220,19 +260,24 @@ def run(args, config, group):
         host_coordination="tcpstore",
         device_communication="shmem",
         paired_timer=args.measure_timer,
+        clock_align=bool(args.clock_align),
+        clock_align_lead_us=args.clock_align_lead_us,
         api="fp8_fp4_mega_moe",
-        numerical_contract="ascend_post_gmm2_route_weight_v1",
+        **numerics,
+        routed_gmm1=numerics["routed_mode"],
+        routed_gmm2=numerics["routed_mode"],
+        shared_mode=shared_mode if model["num_shared_experts"] else None,
         measurement="full_moe",
         weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    model = config["model"]
     buffer = SymmBuffer(
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+        route_weight_before_quant=numerics["route_weight_before_quant"],
         **model,
     )
 
@@ -243,7 +288,7 @@ def run(args, config, group):
             weight = weight.view(torch.float8_e4m3fn)
         return weight, torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu)
 
-    if args.timer or args.measure_timer:
+    if args.timer or args.measure_timer or args.clock_align:
         torch.distributed.init_process_group("hccl")
     if (args.timer or args.measure_timer) and not buffer.timer_enabled:
         raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
@@ -265,13 +310,18 @@ def run(args, config, group):
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
+        if args.clock_align and select_call_backend(buffer, bs) != "mte":
+            raise ValueError("Device clock alignment requires an MTE plan")
+        if numerics["route_weight_before_quant"] and select_call_backend(buffer, bs) != "mte":
+            raise ValueError("DeepGEMM MXFP8 rounding requires the optimized MTE compute plan")
         case = rank_dir / f"bs_{bs}"
         case.mkdir()
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)
         if args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
-            data, scale = quantize_input(x)
+            quantize = quantize_deepgemm if numerics["route_weight_before_quant"] else quantize_input
+            data, scale = quantize(x)
             buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
             buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
             activation = None
@@ -300,12 +350,17 @@ def run(args, config, group):
                 buffer,
                 cumulative_local_expert_recv_stats=stats,
                 x=activation,
+                activation_clamp=numerics["activation_clamp"],
                 timer=timer,
                 **shared_kwargs,
             )
 
-        prefix = None
-        if args.mode == "perf" and not args.measure_timer:
+        clock = prefix = None
+        if args.clock_align:
+            from .clock_align import ClockAlign
+
+            clock = ClockAlign(torch, torch.distributed.group.WORLD, buffer, args.clock_align_lead_us)
+        if args.mode == "perf" and not args.measure_timer and clock is None:
             error = None
             try:
                 alignment = config["alignment"]
@@ -369,7 +424,8 @@ def run(args, config, group):
             except (AssertionError, ValueError) as failure:
                 error = str(failure)
             collective_check(group, f"paired timer output BS={bs}", error)
-            blocks = measure_timer_pair(call, timer, torch, torch.distributed.group.WORLD, case / "paired-profiler")
+            blocks = measure_timer_pair(call, timer, torch, torch.distributed.group.WORLD, case / "paired-profiler",
+                                        clock=clock)
             (case / "timer_samples.json").write_text(json.dumps(blocks), encoding="utf-8")
             ranks = group.all_gather(blocks, f"paired timer samples BS={bs}")
             if rank == 0:
@@ -378,12 +434,13 @@ def run(args, config, group):
                 (case / "timer_pair.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             del baseline, timer
         else:
-            samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs)
+            samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs, clock=clock)
             (case / "kernel_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
             timings = [sample["duration_us"] for sample in samples]
             per_rank = group.all_gather(timings, f"profiling BS={bs}")
             report = summarize_rounds(per_rank, int(os.environ["LOCAL_WORLD_SIZE"]))
-            report["alignment"] = config["alignment"]
+            report["alignment"] = (dict(clock_align=True, lead_us=args.clock_align_lead_us)
+                                   if clock is not None else config["alignment"])
             report["measurement"] = "full_moe"
             report["backend"] = buffer.last_launched_backend
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
@@ -410,8 +467,8 @@ def run(args, config, group):
                 call()
             torch.npu.synchronize()
             group.barrier(f"timer batch BS={bs}")
-            trace_call = aligned_forward(call, torch, torch.distributed.group.WORLD, result.device)
-            trace_call(timer)
+            trace_call = aligned_forward(call, torch, torch.distributed.group.WORLD, result.device, clock=clock)
+            release = trace_call(timer)
             torch.npu.synchronize()
             if uninstrumented is not None:
                 from .reference import error_metrics
@@ -422,6 +479,9 @@ def run(args, config, group):
                 if any(not item["finite"] or item["relative_rmse"] > args.relative_rmse for item in comparisons):
                     raise AssertionError(f"BS={bs}: timer-on/off output mismatch")
             timer_dir = args.output_dir / f"bs_{bs}" / "timer"
+            if release is not None:
+                timer_dir.mkdir(parents=True, exist_ok=True)
+                (timer_dir / f"rank_{rank}_clock.json").write_text(json.dumps(release, indent=2), encoding="utf-8")
             backend = buffer.last_launched_backend
             (case / "timer_backend.json").write_text(json.dumps({"backend": backend, "rank": rank}), encoding="utf-8")
             breakdown = None
@@ -452,7 +512,7 @@ def run(args, config, group):
         group.barrier(f"case complete BS={bs}")
     group.barrier("before SHMEM teardown")
     buffer.destroy()
-    if args.timer or args.measure_timer:
+    if args.timer or args.measure_timer or args.clock_align:
         torch.distributed.destroy_process_group()
     group.close()
 

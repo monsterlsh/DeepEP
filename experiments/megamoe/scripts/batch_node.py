@@ -93,6 +93,8 @@ def benchmark_command(plan, run_dir, rank, bs):
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
     if plan.get("measure_timer"):
         command += ["--measure-timer"]
+    if plan.get("clock_align"):
+        command += ["--clock-align", "1", "--clock-align-lead-us", str(plan["clock_align_lead_us"])]
     if plan["timer"]:
         command += ["--timer", "--timer-ranks", "0-7"]
     return command
@@ -262,6 +264,7 @@ with open(sys.argv[1], "w") as f:
                     str(run_dir / f"bs_{bs}/bs_{bs}/timer"),
                     "--ranks",
                     "0-7",
+                    *(["--time-origin", "calibrated", "--merge"] if plan.get("clock_align") else []),
                 ]
             )
 

@@ -103,6 +103,13 @@ add_custom_command(OUTPUT "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 
+set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/clock_align.cpp")
+set(clock_object "${CMAKE_CURRENT_BINARY_DIR}/clock_align.o")
+add_custom_command(OUTPUT "${clock_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${clock_entry}" -o "${clock_object}"
+    DEPENDS "${clock_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${clock_object}")
+
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}

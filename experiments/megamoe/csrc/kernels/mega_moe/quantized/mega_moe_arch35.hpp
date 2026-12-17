@@ -391,7 +391,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     const uint32_t combineSlots = Aiv1AsyncEvents::CombineSlots;
     const auto resident = MakeAiv1ResidentUbLayout(
         commonConfig_.tokenHiddenDim, commonConfig_.worldSize, commonConfig_.moeExpertPerRank,
-        bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots);
+        bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots,
+        A_ELEMS_PER_BYTE);
     uint32_t cumsumInfoTensorAddr = static_cast<uint32_t>(resident.dispatchBase);
     scratch.cumsumInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, cumsumInfoTensorAddr, cumsumInfoTensorSize / sizeof(int32_t));
@@ -789,7 +790,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, false>(
         aivJob_, commonConfig_, params_, quantProcessConfig_, quantScratch_);
     if constexpr (g_coreType == AIV) {
-        if (inputMode_ == InputPreparationMode::CountEpoch && !FlashRouteAfterReset(params_)) {
+        if (inputMode_ == InputPreparationMode::CountEpoch && !FlashCompactPair(params_.tilingData)) {
             // 量化核与 count 发送核不一定相同：发布 count 前必须保证所有本地 token/scale 可读。
             PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
@@ -798,7 +799,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     if constexpr (g_coreType == AIV) {
         timer_.End(OptimizedAscendTimer::AIV_QUANT);
     }
-    if (inputMode_ != InputPreparationMode::Aiv1RouteOverlap && !FlashRouteAfterReset(params_)) {
+    if (inputMode_ != InputPreparationMode::Aiv1RouteOverlap && !FlashCompactPair(params_.tilingData)) {
         if constexpr (g_coreType == AIV) {
             timer_.Start(OptimizedAscendTimer::AIV_ROUTE_MASK);
         }
@@ -819,9 +820,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
-    if (inputMode_ == InputPreparationMode::CountEpoch || FlashDirectCountEpoch(params_)) {
-        // The local input barrier precedes direct AIV1 routing.
-        // 路由已发布 old+1；后续公共屏障使本地消费者看到同一轮 epoch。
+    if constexpr (g_coreType == AIV && ENABLE_A8W4) {
+        if (params_.tilingData->topoType == TOPO_TYPE_MTE && !params_.tilingData->variableTokenCounts &&
+            params_.tilingData->numMaxTokensPerRank > SHARED_DECODE_MAX_BS) {
+            MegaMoeCountEpoch::InvalidateInactiveCounts(aivJob_, params_, CalcMteExpertCountRankStride(moeExpertPerRank_));
+        }
+    }
+    if (inputMode_ == InputPreparationMode::CountEpoch || UsePrefillCountEpoch(params_.tilingData)) {
+        // Ordinary decode has already published old+1. AIV1 prefill and
+        // compact-pair decode publish the advanced epoch after the barrier.
         AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
     }
 }
@@ -849,7 +856,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputRouteHandsh
     if (inputMode_ == InputPreparationMode::CountEpoch) {
         return;
     }
-    exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
+    const bool prefillCountEpoch = UsePrefillCountEpoch(params_.tilingData);
+    if (!prefillCountEpoch) {
+        exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
+    }
     if (inputMode_ == InputPreparationMode::Aiv1RouteOverlap) {
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
@@ -859,7 +869,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputRouteHandsh
                                                  sendMaskScratch_);
                 PipeBarrier<PIPE_ALL>();
                 timer_.End(OptimizedAscendTimer::AIV_ROUTE_MASK);
-                if (FlashDirectCountEpoch(params_)) return;
+                if (prefillCountEpoch) return;
                 timer_.Start(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
                 CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, routeJob,
                                                aivCoreIdx_ - GetSubBlockIdx(),
@@ -988,7 +998,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     // Pack, reset and advance every physical counter before one common
     // barrier. Publish indices and the current epoch only afterwards.
     // Per-source arrival is still checked by every consuming AIV1.
-    if (FlashRouteAfterReset(params_)) {
+    if (FlashCompactPair(params_.tilingData)) {
         if constexpr (g_coreType == AIV) {
             timer_.Start(OptimizedAscendTimer::AIV_ROUTE_MASK);
         }
