@@ -54,3 +54,23 @@ def test_tuned_plan_and_bank_lifetime(backend, monkeypatch, mma, world):
         buf.destroy()
     with pytest.raises(ValueError, match="dispatch_slots"):
         api.SymmBuffer(Group(), 384, 1024, 6, 5120, 2304, **dict(options, dispatch_slots=1))
+
+
+def test_batch_node_round_trip_of_flash_config(tmp_path):
+    import json
+    from pathlib import Path
+    from deep_ep_experimental.megamoe.benchmark import load_config
+
+    config = json.loads((Path(__file__).parent / "w4a4/flash_ep64_e384.json").read_text())
+    config.update(combine_transport="mte", wave_groups=4, dispatch_slots=3, early_reduce=True,
+                  flash_profiles={"a4w4/8/384/1/128": {"wave_groups": 2}}, rms_eps=1e-6)
+    path = tmp_path / "case.json"
+    path.write_text(json.dumps(config))
+    parsed = load_config(path, "128")
+    assert parsed["rms_eps"] == 1e-6
+    assert flash_options(parsed, 8, "a4w4") == dict(
+        wave_groups=4, dispatch_slots=3, early_reduce=True, combine_transport="mte"
+    )
+    path.write_text(json.dumps(dict(config, invalid=True)))
+    with pytest.raises(ValueError, match="schema"):
+        load_config(path)

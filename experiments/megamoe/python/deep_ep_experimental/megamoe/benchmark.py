@@ -54,7 +54,10 @@ def load_config(name, bs_values=None, *, numerics=None):
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    supported = required | {"alignment", "shared_weight_bits", "numerics"}
+    supported = required | {
+        "alignment", "shared_weight_bits", "numerics", "combine_transport", "early_reduce",
+        "wave_groups", "dispatch_slots", "flash_profiles", "rms_eps",
+    }
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     config.setdefault("shared_weight_bits", 8)
