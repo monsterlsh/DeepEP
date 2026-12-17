@@ -1,0 +1,246 @@
+# DeepEP Flash 验收手册
+
+本手册区分三项结论。CPU Golden 和 NPU 小算子级联同时通过才说明数值达到验收标准。配对计时通过表示采样有效。能否持平 DeepGEMM 取决于同 EP、同精度、同批量的实测对照。
+
+- 迁移代码见 [分阶段记录](flash-ep64-migration.md)，单机设备证据见 [EP8 记录](flash-ep8-validation.md)。
+- 迁移前的 DeepEP 为 lueelu/main 的 `b4adf14e`，迁移后实测代码对应 `c166a56e`。`75710981` 额外允许批量启动器回读调优配置。主测默认数值和计时方式未变。采用当前脚本发起可选实验时，使用包含该修复的 wheel。
+- 级联使用 mega_test 的 `b3e0bc7`。它执行独立的 HCCL AllToAll、排序、分专家量化和两次矩阵乘、逆排列、回传和归并。只复用统一的测试数据定义。融合算子和级联分别运行，同步完成后才比较。
+
+**验收入口**　[192 组逐档用例及命令](flash-cases.csv) · [EP8 三方精度与计时结果](flash-ep8-results.csv) · [泛化用例，暂不执行](flash-deferred.csv)
+
+按 ID 可以将主测清单和结果表关联。清单每行给出单档定位和正式六档两种命令。正式验收同一组的六档复用一个 buffer，统一采用 BS 上限 1024。每组连续六行的“六档”命令只执行一次。相对误差在 CSV 中是小数，耗时单位为 μs。
+
+## 本轮结果（2026-12-18，北京时间）
+
+| 规模 | DeepEP 对 CPU | 级联对 CPU 及 DeepEP 对级联 | 当前版配对计时 | 旧版 A8W4 | 尚缺条件 |
+| --- | --- | --- | --- | --- | --- |
+| EP8 | 48/48 | 48/48 | 48/48 | 0/24 | 旧版已构建并通过 192 个 Golden 文件预检，等待独占 8 卡 |
+| EP16 | 未上卡 | 未上卡 | 未上卡 | 未上卡 | A4W4 E384 S1 BS32 的 16 个 CPU 文件已校验，512 个 token，3072 条路由。未取得两台空闲机器 |
+| EP32 | 未上卡 | 未上卡 | 未上卡 | 未上卡 | 需要 4 台同时空闲且通信可用的机器 |
+| EP64 | 未上卡 | 未上卡 | 未上卡 | 未上卡 | 当前范围只有 7 台，每台 8 卡。全部可用时仍缺 1 台 |
+
+EP8 在 177.31.23.1 的 8 张 Ascend 950DT 上完成，后端为 `mte_optimized`。每种对照均覆盖 129,024 个 token。三组比较的超限元素均为 0，接收计数和两次累计值均正确。DeepEP 对 CPU 和级联对 CPU 的最差相对 RMSE 均为 **0.068028%**，出现在 A4W4 E448 S0 BS512。DeepEP 对级联的最差值为 **0.038584%**，出现在 A8W4 E448 S0 BS128。首次级联烟测暴露了有存储偏移量的切片读错专家的问题。对专家张量使用独立存储后重新执行全部 48 组，结果表仅取完整重测。
+
+EP8 关闭 Timer 后的逐轮最慢卡 P50 如下。列名为每卡 BS，单位为 μs。
+
+| 路由 | E | 共享 | 32 | 64 | 128 | 256 | 512 | 1024 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A8W4 | 384 | 关 | 373.23 | 381.28 | 391.05 | 440.24 | 592.38 | 804.55 |
+| A8W4 | 384 | A8W8 | 389.53 | 401.99 | 422.23 | 494.81 | 651.94 | 859.59 |
+| A8W4 | 448 | 关 | 423.46 | 431.51 | 442.81 | 465.40 | 650.23 | 870.69 |
+| A8W4 | 448 | A8W8 | 440.71 | 453.00 | 474.81 | 520.34 | 720.17 | 945.56 |
+| A4W4 | 384 | 关 | 391.73 | 403.68 | 414.41 | 434.44 | 505.88 | 743.56 |
+| A4W4 | 384 | A8W8 | 425.70 | 444.72 | 470.10 | 492.98 | 594.09 | 867.72 |
+| A4W4 | 448 | 关 | 445.60 | 458.19 | 471.11 | 493.38 | 551.51 | 772.50 |
+| A4W4 | 448 | A8W8 | 479.35 | 498.61 | 526.20 | 550.78 | 641.96 | 910.26 |
+
+旧版 A8W4 尚未实测的单元格留空，状态为 `PENDING`。旧版无两层原生 A4W4，状态为 `N/A`。没有同机对照时不计算加速比。尚无完整的 DeepGEMM 同形状实测，不能据此判断性能持平。
+
+本轮当前版和迁移前版 wheel 的 SHA-256 分别为 `81025152eb102bbef3456f9211f06d2e580f721c9c8c5120f8da89c58b007e37` 和 `6c4f506ca135b21f919ac96b65937227321e39f2959f457d1cd62d1adb1b6d64`。复测时记录实际构建摘要。
+
+## 1. 可执行用例
+
+固定 H=5120、I=2304、TopK=6、E=384 或 448、S=0 或 1，等长 balanced 路由、seed 1234、SwiGLU 硬限幅 10。路由权重在激活量化前乘且只乘一次，S1 两层共享专家均为 A8W8。BS 为**每卡** token 数，严格采用 DeepGEMM 脚本的 **32、64、128、256、512、1024**。每种 EP 各 48 组形状，四种 EP 共 192 组。所有主测均用全部 token。
+
+| EP | 节点数 × 卡数 | 每 rank 路由专家数 E384 / E448 | 全局 token 数 | 每个 BS 的有效回传行数 | 主测覆盖 |
+| --- | --- | --- | --- | --- | --- |
+| EP8 | 1 × 8 | 48 / 56 | 8 × BS | 48 × BS | 单机 MTE，四种组合 |
+| EP16 | 2 × 8 | 24 / 28 | 16 × BS | 96 × BS | 双机 MTE，四种组合 |
+| EP32 | 4 × 8 | 12 / 14 | 32 × BS | 192 × BS | 四机 MTE，四种组合 |
+| EP64 | 8 × 8 | 6 / 7 | 64 × BS | 384 × BS | 八机 MTE，另列 Hybrid 对照 |
+
+每种规模均有 E384 与 E448 两种配置。A4W4 的路由 GMM1 和 GMM2 均须执行原生 FP4×FP4。单层升精、仅 CPU 模拟或改用 A8W4 不能计作 A4W4 通过。S0 不传共享权重，S1 加入一个共享专家。
+
+| 参数 | 路由 GMM1 / GMM2 | 共享专家 | 迁移前性能 | 单独执行参数 |
+| --- | --- | --- | --- | --- |
+| A4-S0 | A4W4 / A4W4 | 无 | N/A | `--mode a4w4 --shared 0` |
+| A4-S1 | A4W4 / A4W4 | A8W8 | N/A | `--mode a4w4 --shared 1` |
+| A8-S0 | A8W4 / A8W4 | 无 | 支持，待测 | `--mode a8w4 --shared 0` |
+| A8-S1 | A8W4 / A8W4 | A8W8 | 支持，待测 | `--mode a8w4 --shared 1` |
+
+### 环境、分组和运行顺序
+
+1. 从 `root@177.31.23.1` 作为跳板访问授权节点。每次先用 `hostname`、`cat /proc/sys/kernel/random/boot_id`、`npu-smi info` 与 `lslocks` 核实不同物理机、卡的健康、占用和整机/逐卡预约。启动前两次检查全部空闲。任一节点忙、锁被占用、SSH 失败、环境缺失或节点不够，该规模记为未运行。不能用同一节点重复凑数。
+2. 固定同一套 CANN、驱动、Torch、torch_npu、SHMEM、CATLASS 和八张可见设备。校验每台机器的 wheel SHA-256 和模型 JSON。当前与旧版 wheel 分开安装并记录实际导入路径。用支持 MegaMoE 和 Timer 的构建，保留 `_build_info.json`。实测为 Ascend 950DT、CANN 9.2.0、Torch 2.10.0、torch_npu 2.10.0.post7。配对计时需要 `torch.npu._sleep` 和 L2 flush 可用。
+3. 每台机器在 DeepEP 根目录启动相同 case。NODE_RANK 从 0 连续编号，每机 8 个进程。MASTER_ADDR 取实际 rank 0 机器的通信 IP，HCCL_IF_IP 使用本机 IP。MASTER_PORT 和 SHMEM 端口不同且均空闲。多组作业使用不同端口和 RUN_ROOT。若使用本地盘，汇总时按全局 rank 归档各机结果。
+4. 先生成或校验 CPU Golden，再做当前版 CPU 对照与级联对照，然后单独运行配对计时。跨机 CPU 生成速度差异较大时，先在所有主机完成 golden 阶段再运行 cpu 和 cascade。Golden 复用须通过版本、形状、输入、路由和内容摘要检查。新旧版性能用同一台机器、同一拓扑和无其他任务干扰的窗口。
+
+~~~bash
+# 单机示例。路径改为实际 checkout 和独立的结果目录。
+export MEGA_TEST=/path/to/mega_test
+export RUN_ROOT=/path/to/results/flash-001
+export NODE_RANK=0 MASTER_ADDR=127.0.0.1 MASTER_PORT=29654
+export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:26733
+# EP8 允许自动选本机网卡。如需指定，填本机通信 IP。
+unset HCCL_IF_IP
+case_script=experiments/megamoe/scripts/flash_case.py
+# 多机时每台都要设置 NODE_RANK、本机 HCCL_IF_IP 和相同的 MASTER_ADDR、DEEPEP_SHMEM_ENDPOINT。
+# export NODE_RANK=1 HCCL_IF_IP=$WORKER_IP MASTER_ADDR=$HEAD_IP DEEPEP_SHMEM_ENDPOINT=tcp://$HEAD_IP:26733
+~~~
+
+[启动脚本](../scripts/flash_case.py) 只启动本机 8 个 worker。加 `--plan` 可预览完整参数，不启动进程。省略 `--bs` 代表一次跑全部六档。单档调试可加 `--bs 32`。单独复测某个 case 要使用新的 RUN_ROOT，保留失败日志。
+
+### 逐 EP 运行
+
+下面每个调用对应一个 EP、一个 E、一种路由精度和一个共享配置的六档 BS。执行前设置同一批次的环境，所有节点按相同顺序调用。单机不需要其他节点。选择一个已确认可用的规模，按表替换 shape 参数即可。
+
+~~~bash
+run_shape() {
+  local ep=$1 e=$2 mode=$3 s=$4 stage
+  for stage in cpu cascade perf; do
+    python "$case_script" "$stage" --ep "$ep" --experts "$e" --mode "$mode" --shared "$s" || return 1
+  done
+}
+
+# 单组示例与下面的全矩阵二选一。选择目标规模的一行，去掉行首注释后执行。
+# run_shape 8  384 a4w4 1
+# run_shape 16 384 a4w4 1
+# run_shape 32 384 a4w4 1
+# run_shape 64 384 a4w4 1
+~~~
+
+~~~bash
+# 全矩阵按 EP 独立运行。EP=8 / 16 / 32 / 64。
+EP=8
+for e in 384 448; do
+  for mode in a4w4 a8w4; do
+    for s in 0 1; do
+      run_shape "$EP" "$e" "$mode" "$s" || exit 1
+    done
+  done
+done
+~~~
+
+### 每个案例的一键参数
+
+以下每行执行 6 档。EP、E、路由精度和共享开关共同确定模型形状，命令继承本节的环境及 run_shape 函数。切换 EP 后，先按实际节点数重设分布式变量。
+
+| EP | E | 每卡专家 | 路由 | 共享 | CPU、级联和性能 | 旧版性能，在旧环境执行 |
+| --- | --- | --- | --- | --- | --- | --- |
+| EP8 | 384 | 48 | A8W4 | 关闭 | `run_shape 8 384 a8w4 0` | `python "$case_script" before --ep 8 --experts 384 --shared 0 --mode a8w4` |
+| EP8 | 384 | 48 | A8W4 | A8W8 | `run_shape 8 384 a8w4 1` | `python "$case_script" before --ep 8 --experts 384 --shared 1 --mode a8w4` |
+| EP8 | 384 | 48 | A4W4 | 关闭 | `run_shape 8 384 a4w4 0` | N/A |
+| EP8 | 384 | 48 | A4W4 | A8W8 | `run_shape 8 384 a4w4 1` | N/A |
+| EP8 | 448 | 56 | A8W4 | 关闭 | `run_shape 8 448 a8w4 0` | `python "$case_script" before --ep 8 --experts 448 --shared 0 --mode a8w4` |
+| EP8 | 448 | 56 | A8W4 | A8W8 | `run_shape 8 448 a8w4 1` | `python "$case_script" before --ep 8 --experts 448 --shared 1 --mode a8w4` |
+| EP8 | 448 | 56 | A4W4 | 关闭 | `run_shape 8 448 a4w4 0` | N/A |
+| EP8 | 448 | 56 | A4W4 | A8W8 | `run_shape 8 448 a4w4 1` | N/A |
+| EP16 | 384 | 24 | A8W4 | 关闭 | `run_shape 16 384 a8w4 0` | `python "$case_script" before --ep 16 --experts 384 --shared 0 --mode a8w4` |
+| EP16 | 384 | 24 | A8W4 | A8W8 | `run_shape 16 384 a8w4 1` | `python "$case_script" before --ep 16 --experts 384 --shared 1 --mode a8w4` |
+| EP16 | 384 | 24 | A4W4 | 关闭 | `run_shape 16 384 a4w4 0` | N/A |
+| EP16 | 384 | 24 | A4W4 | A8W8 | `run_shape 16 384 a4w4 1` | N/A |
+| EP16 | 448 | 28 | A8W4 | 关闭 | `run_shape 16 448 a8w4 0` | `python "$case_script" before --ep 16 --experts 448 --shared 0 --mode a8w4` |
+| EP16 | 448 | 28 | A8W4 | A8W8 | `run_shape 16 448 a8w4 1` | `python "$case_script" before --ep 16 --experts 448 --shared 1 --mode a8w4` |
+| EP16 | 448 | 28 | A4W4 | 关闭 | `run_shape 16 448 a4w4 0` | N/A |
+| EP16 | 448 | 28 | A4W4 | A8W8 | `run_shape 16 448 a4w4 1` | N/A |
+| EP32 | 384 | 12 | A8W4 | 关闭 | `run_shape 32 384 a8w4 0` | `python "$case_script" before --ep 32 --experts 384 --shared 0 --mode a8w4` |
+| EP32 | 384 | 12 | A8W4 | A8W8 | `run_shape 32 384 a8w4 1` | `python "$case_script" before --ep 32 --experts 384 --shared 1 --mode a8w4` |
+| EP32 | 384 | 12 | A4W4 | 关闭 | `run_shape 32 384 a4w4 0` | N/A |
+| EP32 | 384 | 12 | A4W4 | A8W8 | `run_shape 32 384 a4w4 1` | N/A |
+| EP32 | 448 | 14 | A8W4 | 关闭 | `run_shape 32 448 a8w4 0` | `python "$case_script" before --ep 32 --experts 448 --shared 0 --mode a8w4` |
+| EP32 | 448 | 14 | A8W4 | A8W8 | `run_shape 32 448 a8w4 1` | `python "$case_script" before --ep 32 --experts 448 --shared 1 --mode a8w4` |
+| EP32 | 448 | 14 | A4W4 | 关闭 | `run_shape 32 448 a4w4 0` | N/A |
+| EP32 | 448 | 14 | A4W4 | A8W8 | `run_shape 32 448 a4w4 1` | N/A |
+| EP64 | 384 | 6 | A8W4 | 关闭 | `run_shape 64 384 a8w4 0` | `python "$case_script" before --ep 64 --experts 384 --shared 0 --mode a8w4` |
+| EP64 | 384 | 6 | A8W4 | A8W8 | `run_shape 64 384 a8w4 1` | `python "$case_script" before --ep 64 --experts 384 --shared 1 --mode a8w4` |
+| EP64 | 384 | 6 | A4W4 | 关闭 | `run_shape 64 384 a4w4 0` | N/A |
+| EP64 | 384 | 6 | A4W4 | A8W8 | `run_shape 64 384 a4w4 1` | N/A |
+| EP64 | 448 | 7 | A8W4 | 关闭 | `run_shape 64 448 a8w4 0` | `python "$case_script" before --ep 64 --experts 448 --shared 0 --mode a8w4` |
+| EP64 | 448 | 7 | A8W4 | A8W8 | `run_shape 64 448 a8w4 1` | `python "$case_script" before --ep 64 --experts 448 --shared 1 --mode a8w4` |
+| EP64 | 448 | 7 | A4W4 | 关闭 | `run_shape 64 448 a4w4 0` | N/A |
+| EP64 | 448 | 7 | A4W4 | A8W8 | `run_shape 64 448 a4w4 1` | N/A |
+
+## 2. 每项检查与判定
+
+| 阶段 | 操作 | 判定 | 证据文件 |
+| --- | --- | --- | --- |
+| golden | 同一 BF16 源生成预量化输入、原始权重和 scale，计算全部路由与共享输出 | 每档每个源 rank 都有完整有效缓存，选中 token 为 0 到 BS−1 | 按契约摘要分目录的 rank_*.npz |
+| cpu | DeepEP 融合调用两次。计数器初值 7，分别保存一次和累加结果 | 单次计数等于 CPU 直方图，第二次等于 7 加两倍直方图。每个 rank 的所有元素与 CPU 比较 | rank_0/bs_*/accuracy.json、各 rank 的 manifest.json |
+| cascade | 在 mega_test 中用相同 BF16 源、权重和 TopK 显式分发到专家。级联使用独立小算子。回传后按原 token 和 TopK 槽位累加，再加共享输出 | DeepEP 对 CPU、级联对 CPU、DeepEP 对级联三组均通过，且本地专家计数逐项一致。结果缺失按失败处理 | rank 0 写出的 a*w4_E*_S*/bs_*.json 和 summary.csv |
+| perf | 调用本仓 benchmark 的 --mode perf --measure-timer --timer，采集独立流水 | 计时开关前后输出有限且通过 assert_close（rtol=0.02，atol=0.01），各 rank 数据完整有效。每个开关各有 60 个逐轮最慢卡样本 | timer_samples.json、timer_pair.json、timer_backend.json、timer/、resources.json |
+| before | 使用迁移前 b4adf14e wheel 的原始 A8W4 算子，在同一输入上复用配对采样逻辑 | 对齐预量化数据、权重、加权时机、限幅、计时和 EP。A4W4 没有原生旧基线，必须写 N/A | 旧版本 manifest、精度记录、逐 rank 配对样本和分位数 |
+
+**精度门限**要求所有元素有限。每元素绝对误差小于 0.01 时取绝对值，否则除以两侧绝对值较大值与 2⁻¹⁴/0.01 的最大值加 10⁻⁹。混合误差大于 0.01 的比例不得超过 5%，最大混合误差不超过 0.1。三组比较的逐 rank 相对 RMSE 都不得超过 2%，以捕获全条路由漏算但绝对误差偏小的情况。2% 是当前仓内初始门限，不能据此忽略计数错误。使用不同排序或截断后的 token 采样不算通过。
+
+**性能采样**采用关、开、开、关四段。每段预热 10 次，保留 30 次。先对同一轮所有 rank 的融合内核时间取最大值，再按同一 Timer 状态汇总 60 个样本，统计 P50、P95、P99，单位微秒。主指标使用 Timer 关闭，开启只用于分析开销和流水。不能用默认 perf 的最快 rank 均值替换此值。提速倍数等于迁移前 P50 除以迁移后 P50。延迟变化等于迁移后除以迁移前再减一。负数代表变快。每个 EP、E、S、精度、BS 分开判断。只有同条件的实测才可用于速度结论。
+
+### 迁移前的同口径基线
+
+迁移前 wheel 不含配对计时 CLI。先在当前环境中完成 golden，用同一 RUN_ROOT 在隔离的旧版环境调用 [对照脚本](../scripts/flash_before.py)。不要将当前版 Python 包放在旧版 PYTHONPATH 前面。每个 host 的旧版进程仍从本机相同 rank 开始。脚本和配置来自当前 checkout，融合库来自旧版 wheel。
+
+~~~bash
+# 旧版隔离环境已激活，当前工作目录仍为新 checkout 的根目录。
+EP=8
+for e in 384 448; do
+  for s in 0 1; do
+    python "$case_script" before --ep "$EP" --experts "$e" --mode a8w4 --shared "$s" || exit 1
+  done
+done
+~~~
+
+完成两版运行后，按全局 rank 将各机的 cpu、perf、before 和主机 0 的 cascade 目录汇齐。核对主机顺序、构建、卡型、软件版本及独占记录后，在当前 checkout 使用 [对比脚本](../scripts/flash_compare.py)。脚本对 24 组 A8W4 复算每轮最慢 rank，核对两版的精度、计数、级联汇总、旧版构建指纹和计时报告。任一精度失败则保留原始时延，留空加速比并以非零状态退出。主机身份需结合原始启动记录核实。
+
+~~~bash
+python experiments/megamoe/scripts/flash_compare.py --ep "$EP" --root "$RUN_ROOT" \
+  --csv "$RUN_ROOT/ep${EP}-a8w4-before-after.csv"
+~~~
+
+### DeepGEMM 同精度目标
+
+在 DeepGEMM checkout 执行。原始入口 `scripts/pull_and_run_megamoe_ep64.sh --timer 1` 会先快进更新。固定版本对照可直接调用下列底层启动器，记录 code_sync.json 中的提交。主机列表必须显式传入，第一台是实际执行的主节点，跨机通过 23 跳板。未配置完整主机列表时不运行。原版 2b14c07 的批量启动器只固定 E384、A8W4、S1。其他组合要求含相应路由、专家数和共享开关的版本，且修改已进入打包用的提交。禁止把未提交的命令行扩展当作已分发的设备版本。
+
+~~~bash
+# HOSTS 是 Bash 数组，含 EP/8 台不同主机，已完成空闲与网络检查。
+cd "$DEEPGEMM_ROOT"
+for timer in 0 1; do
+  bash scripts/launch_megamoe_ep64.sh --hosts "${HOSTS[@]}" --num-processes 8 \
+    --routing balanced --bs 32 64 128 256 512 1024 --timer "$timer" || exit 1
+done
+# 带扩展选项的版本再按形状添加 --routed-mode a4w4 --num-experts 448 --num-shared-experts 0
+~~~
+
+用关闭 Timer 的 rank_max_percentiles.csv 比较同一档 BS 的分位数，使用开启的时间线定位首波等待、路由投影、回传和归约瓶颈。DeepGEMM 的单次采样通常为 30 轮，DeepEP 另保留两个 30 轮关闭区间，以便逐段比较。两侧的预热、时钟校准、缓存状态、LL 和拓扑都要记录。单机 EP8 的 E384 表示每卡 48 个路由专家，无法替代 EP64 的每卡 6 个路由专家。
+
+## 3. 泛化与诊断清单（暂不执行）
+
+[逐 EP 预览清单](flash-deferred.csv)包含 200 组参数，覆盖 6 个通用专项各 32 组及 EP64 Hybrid 8 组。每组包含所需阶段的完整预览命令和判定项。这些用例留待专项验证，不计入四个 EP 的主测覆盖率。以下命令均为预览，仅在另行启动专项时去掉 --plan。一级变量保持不变，单次只改变表内条件。EP8、16、32、64 分别对应 1、2、4、8 台机器。
+
+| 编号 | 范围 | 参数 | 关注点 |
+| --- | --- | --- | --- |
+| G01 | 全部 EP | cpu --variant random | 非均匀分布及负路由权重下的单次和累计计数、边界行与 CPU 输出 |
+| G02 | 全部 EP | cpu --variant skewed | 空 peer、热点专家、超长专家片段，不能卡死或漏写 |
+| G03 | 全部 EP | cpu 和 perf 各用 --variant early | 双缓冲、哨兵判定、共享迟到时回退，比较标准路径误差与 P95 |
+| G04 | 全部 EP | cpu --variant rms | 归约后 BF16 舍入，再用 FP32 计算 RMSNorm，epsilon 为 1e-6 |
+| G05 | 仅 EP64 | cpu 和 perf 各用 --variant hybrid | 同机 MTE、跨机 UDMA、真实发出行数与队列排空。balanced 每轮共 384×BS 行，同机 48×BS，跨机 336×BS。预留队列不能证明实际传输 |
+| G06 | 全部 EP | perf --variant clock | 核对设备采样、放行偏差和流水可合并性，不能与未校准组混报 |
+| G07 | 全部 EP | reuse | 69 轮复用及慢 rank，包含 BS1、256、257 的协议边界。独立压力序列不改变主测六档。EP8 已有侧边历史回归，当前不重跑 |
+
+~~~bash
+python "$case_script" cpu --ep 16 --experts 448 --shared 1 --mode a4w4 --variant skewed --plan
+python "$case_script" perf --ep 64 --experts 384 --shared 1 --mode a8w4 --variant hybrid --plan
+python "$case_script" reuse --ep 32 --experts 384 --shared 0 --mode a4w4 --plan
+~~~
+
+## 4. 归档核对
+
+目录为 RUN_ROOT/ep规模/变体/模式_E专家数_S共享数/bs_档位/阶段。保存实际命令、版本、wheel 摘要、主机顺序、运行时间、退出码、日志和原始 rank 数据。失败保留首个异常及其 rank，重跑另存。Python 驱动返回成功后仍须核验所有 rank 和 BS 齐全。
+
+~~~bash
+# 单个 EP 的 8 组全部归档后，在具备所有 rank 结果的主机执行。
+export DEEPEP_MEGAMOE_TEST_EP="$EP"
+for e in 384 448; do
+  for s in 0 1; do
+    for mode in a4w4 a8w4; do
+      suite=W4A4
+      if [[ $mode == a8w4 ]]; then suite=W4A8; fi
+      if [[ $s == 0 ]]; then suite=${suite}_S0; fi
+      dir="$RUN_ROOT/ep$EP/standard/${mode}_E${e}_S${s}/bs_32-64-128-256-512-1024"
+      export "DEEPEP_${suite}_E${e}_ACCURACY=$dir/cpu"
+      export "DEEPEP_${suite}_E${e}_PERF=$dir/perf"
+    done
+  done
+done
+python -m pytest -q experiments/megamoe/tests/w4a4/test_ep64.py::test_flash_ep64 -ra
+~~~
+
+只有 96 项全部通过且没有跳过，才能判定该 EP 的仓内精度和计时归档完整。级联另检查 8 个 summary.csv 中的 48 项，并保留全量 rank JSON。CPU 与级联未通过、未完成或精度模式不一致的配置不进入性能结论。
