@@ -39,7 +39,7 @@ public:
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
-         int64_t shared_intermediate = 0);
+         int64_t shared_intermediate = 0, bool is_a4w4 = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -50,8 +50,10 @@ public:
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
-        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
+        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
+        c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt);
 
+    bool is_a4w4() const { return is_a4w4_; }
     void warmup_jit(uint32_t shared_mode = 0);
     torch::Tensor clock_sample(bool reset) const;
     torch::Tensor clock_wait(int64_t deadline) const;
@@ -109,18 +111,20 @@ private:
     std::string last_launched_backend_;
     uint64_t ffts_;
     int64_t local_rows_ = 0;
+    bool is_a4w4_ = false;
     bool requires_optimized_ = false;
     bool compute_replay_ = false;
 };
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized = false, const std::string& backend = "mte",
-                    bool route_weight_before_quant = false);
+                    bool route_weight_before_quant = false, bool is_a4w4 = false);
 
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant = false, bool variable_token_counts = false,
-                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true);
+                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true,
+                            bool is_a4w4 = false);
 
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 

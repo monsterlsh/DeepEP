@@ -20,6 +20,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
+NUMERICS = ("legacy", "deepgemm-a8w4", "deepgemm-a4w4")
 
 
 def select_hosts(config, ep, master=None):
@@ -43,7 +44,7 @@ def parse_args(argv=None):
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
-    parser.add_argument("--numerics", choices=("legacy", "deepgemm-a8w4"), help="Override the numerical preset")
+    parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
@@ -92,8 +93,9 @@ def make_plan(args):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if args.numerics is not None:
         config["numerics"] = args.numerics
-    if config.get("numerics", "legacy") not in ("legacy", "deepgemm-a8w4"):
-        raise ValueError("Unsupported NPU numerics. Use deep_ep_experimental.megamoe.golden for A4W4 CPU Golden")
+    preset = config.get("numerics", "legacy")
+    if preset not in NUMERICS:
+        raise ValueError(f"Unknown MegaMoE numerics: {preset}")
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
@@ -103,8 +105,24 @@ def make_plan(args):
         or any(type(b) is not int or not 0 < b <= 65536 for b in batches)
     ):
         raise ValueError("BS values must be distinct integers in [1,65536]")
-    if config["model"]["num_experts"] % args.ep_size:
+    model = config["model"]
+    if model["num_experts"] % args.ep_size:
         raise ValueError("Global experts must divide EP size")
+    if preset != "legacy" and model["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
+        raise ValueError("DeepGEMM requires A8W8 shared experts")
+    if preset == "deepgemm-a4w4":
+        if args.input != "fp8":
+            raise ValueError("A4W4 requires --input fp8 (prequantized FP4 routed and FP8 shared inputs)")
+        if (
+            args.ep_size != 64
+            or model["hidden"] != 5120
+            or model["intermediate_hidden"] != 2304
+            or model["num_experts"] not in (384, 448)
+            or model["num_topk"] != 6
+            or model["num_shared_experts"] not in (0, 1)
+            or max(batches) > 1024
+        ):
+            raise ValueError("A4W4 requires EP64, H5120, I2304, E384/448, K6, S0/1 and BS in [1,1024]")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port
@@ -320,6 +338,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
     lines = [
         f"[ACCURACY SUMMARY] EP={world} launch={'OK' if launch_ok else 'FAILED'}",
         "  CPU mixed-error limits: bad elements <=5% per rank (error>0.01), max error <=0.1",
+        "  Initial DeepGEMM acceptance threshold: relative RMSE <=2% per rank",
     ]
     if not launch_ok:
         lines.append(f"  launch failure/interruption: see node logs under {run_dir / 'logs'}")
@@ -335,6 +354,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
             ):
                 raise ValueError("missing or duplicate rank")
             for row in reports:
+                has_rmse_gate = str(row.get("numerical_contract", "")).startswith("deepgemm_")
                 if (
                     row["total_tokens"] != bs
                     or type(row["checked_token_count"]) is not int
@@ -344,6 +364,7 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
                     or type(row["bad_elements"]) is not int
                     or not 0 <= row["bad_elements"] <= row["elements"]
                     or row["policy"] != "cpu_mixed_error"
+                    or row.get("relative_rmse_limit") != (0.02 if has_rmse_gate else None)
                     or (row["diff_thd"], row["pct_thd"], row["max_diff"]) != (0.01, 0.05, 0.1)
                     or any(
                         type(row[key]) is not bool
@@ -369,6 +390,8 @@ def summarize_accuracy(run_dir, batches, world, *, launch_ok=True):
                 reasons.append("non-finite output/Golden")
             elif row["bad_elements"] > 0.05 * row["elements"] or row["max_mixed_error"] > 0.1:
                 reasons.append("output error exceeds tolerance")
+            elif row.get("relative_rmse_limit") is not None and row["relative_rmse"] > row["relative_rmse_limit"]:
+                reasons.append(f"relative RMSE {row['relative_rmse']:.4%} exceeds {row['relative_rmse_limit']:.2%}")
             if not row["counts_equal"]:
                 reasons.append("expert counts mismatch")
             if not row["cumulative_counts_equal"]:

@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import golden
-from deep_ep_experimental.megamoe.benchmark import accuracy, inputs, load_config, run
+from deep_ep_experimental.megamoe.benchmark import accuracy, inputs, load_config, resolve_input
 from deep_ep_experimental.megamoe.reference import (
     bf16,
     dequantize_input,
@@ -140,7 +140,7 @@ def test_flash_golden_routed_and_shared(config, routing, numerics):
     np.testing.assert_array_equal(np.concatenate([actual[r][1] for r in (0, 1)]), counts)
 
 
-def test_numerics_cache_and_native_guard(config, tmp_path):
+def test_numerics_cache_and_input_defaults(config, tmp_path):
     paths = set()
     for preset in ("legacy", "deepgemm-a8w4", "deepgemm-a4w4"):
         spec = golden.contract(dict(config, numerics=preset), 2, 7, "fp8", "balanced", 0)
@@ -150,8 +150,9 @@ def test_numerics_cache_and_native_guard(config, tmp_path):
         golden.contract(dict(config, numerics="deepgemm-a4w4", shared_weight_bits=4), 2, 7, "fp8", "balanced", 0)
     with pytest.raises(ValueError, match="Unknown"):
         load_config("smoke", numerics="typo")
-    with pytest.raises(ValueError, match="no native A4W4"):
-        run(None, dict(config, numerics="deepgemm-a4w4"), None)
+    assert resolve_input(config, None) == "bf16"
+    assert resolve_input(dict(config, numerics="deepgemm-a8w4"), None) == "bf16"
+    assert resolve_input(dict(config, numerics="deepgemm-a4w4"), None) == "fp8"
 
 
 def test_partial_cache_only_computes_missing_ranks(config, tmp_path, monkeypatch):

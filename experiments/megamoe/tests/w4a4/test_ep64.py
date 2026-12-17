@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from deep_ep_experimental.megamoe.benchmark import load_config, run
+from deep_ep_experimental.megamoe.benchmark import load_config, resolve_input
 from deep_ep_experimental.megamoe.performance import summarize_timer_pair
 
 from . import BATCHES, EP, EXPERTS, SCENARIOS, config_path
@@ -58,7 +58,7 @@ def scenario(request):
 
 @pytest.mark.parametrize("mode", ["accuracy", "perf"])
 def test_flash_launch_plan(tmp_path, scenario, mode):
-    """Exercise the real launcher in plan-only mode, including the native A4W4 guard."""
+    """Exercise the real launcher in plan-only mode for both routed precisions."""
     routed, shared = scenario
     hosts = tmp_path / "hosts.json"
     hosts.write_text(json.dumps({"hosts": [f"192.0.2.{i}" for i in range(1, 9)]}), encoding="utf-8")
@@ -76,13 +76,10 @@ def test_flash_launch_plan(tmp_path, scenario, mode):
     )
     cmd = launch_command(384, routed, shared, mode, hosts)
     result = subprocess.run([*cmd, "--plan"], env=env, capture_output=True, text=True, timeout=30)
-    if routed == "a4w4":
-        assert result.returncode != 0 and "A4W4 CPU Golden" in result.stderr
-        return
     assert result.returncode == 0, result.stderr
     plan = json.loads(result.stdout)
     assert plan["config"]["model"]["num_shared_experts"] == shared
-    assert plan["config"]["numerics"] == "deepgemm-a8w4"
+    assert plan["config"]["numerics"] == f"deepgemm-{routed}"
     assert tuple(plan["config"]["bs_values"]) == BATCHES
     assert plan["mode"] == mode and plan["measure_timer"] is (mode == "perf")
     assert plan["timer"] is (mode == "perf")
@@ -123,6 +120,7 @@ def check_manifest(manifest, config, mode, rank, bs):
     assert manifest["config"]["shared_weight_bits"] == 8
     assert manifest["config"]["bs_values"] == [bs]
     assert manifest["numerical_contract"] == f"deepgemm_{routed}_pre_quant_v1"
+    assert manifest["api"] == ("fp4_fp4_mega_moe" if routed == "a4w4" else "fp8_fp4_mega_moe")
     assert manifest["routed_mode"] == manifest["routed_gmm1"] == manifest["routed_gmm2"] == routed
     assert manifest["shared_mode"] == ("a8w8" if shared else None)
     assert manifest["route_weight_before_quant"] is True and manifest["activation_clamp"] == 10
@@ -138,6 +136,7 @@ def check_accuracy(reports, bs, hidden, routed):
         assert row["elements"] == bs * hidden
         assert (row["diff_thd"], row["pct_thd"], row["max_diff"]) == (0.01, 0.05, 0.1)
         assert row["passed"] is True and row["finite"] is True
+        assert 0 <= row["relative_rmse"] <= row["relative_rmse_limit"] == 0.02
         assert row["counts_equal"] is True and row["cumulative_counts_equal"] is True
         assert 0 <= row["bad_elements"] <= 0.05 * row["elements"]
         assert 0 <= row["max_mixed_error"] <= 0.1
@@ -182,6 +181,7 @@ def test_reject_hybrid_or_mislabelled_runs(scenario):
         routing="balanced",
         config=config,
         numerical_contract=f"deepgemm_{routed}_pre_quant_v1",
+        api="fp4_fp4_mega_moe" if routed == "a4w4" else "fp8_fp4_mega_moe",
         routed_mode=routed,
         routed_gmm1=routed,
         routed_gmm2=routed,
@@ -192,6 +192,9 @@ def test_reject_hybrid_or_mislabelled_runs(scenario):
     )
     check_manifest(manifest, config, "accuracy", 0, 32)
     other = "a8w4" if routed == "a4w4" else "a4w4"
+    other_api = "fp4_fp4_mega_moe" if other == "a4w4" else "fp8_fp4_mega_moe"
+    with pytest.raises(AssertionError):
+        check_manifest({**manifest, "api": other_api}, config, "accuracy", 0, 32)
     for key in ("routed_mode", "routed_gmm1", "routed_gmm2"):
         with pytest.raises(AssertionError):
             check_manifest({**manifest, key: other}, config, "accuracy", 0, 32)
@@ -201,10 +204,11 @@ def test_reject_hybrid_or_mislabelled_runs(scenario):
 
 
 @pytest.mark.parametrize("shared", [0, 1])
-def test_a4w4_native_guard(shared):
+def test_a4w4_requires_prequantized_inputs(shared):
     config = load_config(config_path(384, shared))
-    with pytest.raises(ValueError, match="no native A4W4"):
-        run(None, config, None)
+    assert resolve_input(config, None) == "fp8"
+    with pytest.raises(ValueError, match="requires --input fp8"):
+        resolve_input(config, "bf16")
 
 
 def test_reject_missing_ranks_sampled_tokens_and_incorrect_counts():
@@ -218,6 +222,8 @@ def test_reject_missing_ranks_sampled_tokens_and_incorrect_counts():
             elements=32 * 5120,
             bad_elements=0,
             max_mixed_error=0,
+            relative_rmse=0.02,
+            relative_rmse_limit=0.02,
             diff_thd=0.01,
             pct_thd=0.05,
             max_diff=0.1,
@@ -240,6 +246,8 @@ def test_reject_missing_ranks_sampled_tokens_and_incorrect_counts():
         dict(cumulative_counts_equal=False),
         dict(bad_elements=8193),
         dict(max_mixed_error=0.101),
+        dict(relative_rmse=0.021),
+        dict(relative_rmse_limit=0.5),
     ):
         with pytest.raises(AssertionError):
             check_accuracy([*reports[:-1], {**reports[-1], **change}], 32, 5120, "a4w4")

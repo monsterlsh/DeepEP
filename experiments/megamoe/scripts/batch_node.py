@@ -216,7 +216,8 @@ with open(sys.argv[1], "w") as f:
 
             wheel = build(root)
         info = wheel_info(wheel)
-        if not info["megamoe"]["enabled"] or (plan["timer"] and not info["megamoe"]["timer"]):
+        needs_timer = plan["timer"] or plan.get("measure_timer")
+        if not info["megamoe"]["enabled"] or (needs_timer and not info["megamoe"]["timer"]):
             raise ValueError("Selected wheel does not support the requested MegaMoE/timer mode")
         if info["cann"] != {"version": cann["Version"], "timestamp": cann.get("timestamp", "unknown")}:
             raise ValueError("Selected wheel was built with a different CANN build")

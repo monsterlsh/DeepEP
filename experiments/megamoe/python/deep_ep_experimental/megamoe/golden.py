@@ -302,7 +302,7 @@ def compare(actual, expected, *, diff_thd=0.01, pct_thd=0.05, max_diff=0.1):
 
 
 def main():
-    from .benchmark import NUMERICS, load_config
+    from .benchmark import NUMERICS, load_config, resolve_input
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke")
@@ -311,7 +311,7 @@ def main():
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8"), help="Default bf16, except fp8 for prequantized A4W4")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -327,6 +327,7 @@ def main():
     from .timer.__main__ import parse_ranks
 
     config = load_config(args.config, args.bs_values, numerics=args.numerics)
+    args.input = resolve_input(config, args.input)
     ranks = parse_ranks(args.ranks)
     if args.ep_size <= 0 or any(rank >= args.ep_size for rank in ranks):
         parser.error("ranks must be within EP size")

@@ -92,6 +92,9 @@ def mte_config_supported(
     mma_type: str,
     num_shared_experts: int,
 ) -> bool:
+    if mma_type == "fp4xfp4":
+        return (world == 64 and num_experts in (384, 448) and 1 <= max_tokens <= 1024 and topk == 6
+                and hidden == 5120 and intermediate == 2304 and num_shared_experts in (0, 1))
     if mma_type not in ("fp8xfp4", "fp8xfp8"):
         return False
     if not (2 <= world <= 128 and 1 <= max_tokens <= 65536 and 1 <= topk <= 32):

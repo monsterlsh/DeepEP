@@ -446,6 +446,19 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         pingpongIdx);
     uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
     bool compat = false;
+    if constexpr (IsSameType<DataTypeIn, bfloat16_t>::value && IsSameType<DataTypeOut, fp4x2_e2m1_t>::value &&
+                  !IsInterleaved_) {
+        if (deepInferQuant_ && routeWeightBeforeQuant_) {
+            auto* bytes = reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput);
+            DeepInferSwiGluQuant<false, true, true>(
+                ubPointers.firstInput, ubPointers.secondInput, bytes,
+                reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
+                reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()), tileRowCount, tileColumnCount,
+                TileN, outputRowStrideElements, clampLimit_);
+            PackMxFp4Codes(bytes, tileRowCount * outputRowStrideElements);
+            compat = true;
+        }
+    }
     if constexpr (IsSameType<DataTypeIn, bfloat16_t>::value && IsSameType<DataTypeOut, fp8_e4m3fn_t>::value &&
                   !IsInterleaved_) {
         if (deepInferQuant_) {

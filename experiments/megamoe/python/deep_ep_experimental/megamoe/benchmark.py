@@ -15,6 +15,8 @@ from .performance import aligned_forward, alignment_config, collect_profile, sum
 
 
 NUMERICS = ("legacy", "deepgemm-a8w4", "deepgemm-a4w4")
+# Initial per-rank acceptance threshold, pending full EP64 NPU calibration.
+DEEPGEMM_RELATIVE_RMSE_LIMIT = 0.02
 
 
 def numerical_settings(config):
@@ -31,6 +33,14 @@ def numerical_settings(config):
         route_weight_before_quant=pre,
         activation_clamp=10.0 if pre else None,
     )
+
+
+def resolve_input(config, requested):
+    if config.get("numerics") == "deepgemm-a4w4":
+        if requested not in (None, "fp8"):
+            raise ValueError("A4W4 requires --input fp8 (prequantized FP4 routed and FP8 shared inputs)")
+        return "fp8"
+    return requested or "bf16"
 
 
 def load_config(name, bs_values=None, *, numerics=None):
@@ -121,6 +131,18 @@ def accuracy(
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
     report.update(error_metrics(actual, expected))
+    # With a shared expert, omitting every routed contribution can still leave
+    # all absolute differences below 0.01, even with correct receive counts.
+    if spec["route_weight_before_quant"]:
+        report["relative_rmse_limit"] = DEEPGEMM_RELATIVE_RMSE_LIMIT
+        if report["finite"] and report["relative_rmse"] > DEEPGEMM_RELATIVE_RMSE_LIMIT:
+            report.update(
+                passed=False,
+                reason=(
+                    f"relative RMSE {report['relative_rmse']:.4%} exceeds initial "
+                    f"DeepGEMM threshold {DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}"
+                ),
+            )
     report.update(
         rank=rank,
         checked_token_count=len(selected),
@@ -144,9 +166,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Override BS list, e.g. 96,4096")
-    parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset (A4W4 is CPU Golden only)")
+    parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset in the model JSON")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument(
+        "--input",
+        choices=("bf16", "fp8"),
+        help="Default bf16, except A4W4 uses fp8 for prequantized FP4 routed / FP8 shared inputs",
+    )
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),
@@ -172,8 +198,6 @@ def main():
     if args.measure_timer and args.mode != "perf":
         parser.error("--measure-timer requires --mode perf")
     config = load_config(args.config, args.bs_values, numerics=args.numerics)
-    if config.get("numerics") == "deepgemm-a4w4":
-        parser.error("A4W4 is CPU Golden only. Use deep_ep_experimental.megamoe.golden")
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -194,10 +218,10 @@ def main():
 
 def run(args, config, group):
     numerics = numerical_settings(config)
-    if numerics["routed_mode"] == "a4w4":
-        raise ValueError("DeepEP has no native A4W4 forward yet")
+    a4 = numerics["routed_mode"] == "a4w4"
+    args.input = resolve_input(config, args.input)
     import torch
-    from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+    from . import api
     from .backend import select_call_backend
     from .reference import make_weights, quantize_deepgemm, quantize_input
     from .validation import collective_check
@@ -247,6 +271,8 @@ def run(args, config, group):
     if any(errors):
         raise RuntimeError(f"Output creation failed; choose a new output directory: {errors}")
     model = config["model"]
+    forward = api.fp4_fp4_mega_moe if a4 else api.fp8_fp4_mega_moe
+    layout = "a4w4_nd" if a4 else "auto"
     shared_mode = "a8w8" if config["shared_weight_bits"] == 8 else "a8w4"
     manifest = dict(
         config=config,
@@ -262,21 +288,19 @@ def run(args, config, group):
         paired_timer=args.measure_timer,
         clock_align=bool(args.clock_align),
         clock_align_lead_us=args.clock_align_lead_us,
-        api="fp8_fp4_mega_moe",
+        api=forward.__name__,
         **numerics,
-        routed_gmm1=numerics["routed_mode"],
-        routed_gmm2=numerics["routed_mode"],
         shared_mode=shared_mode if model["num_shared_experts"] else None,
         measurement="full_moe",
         weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
-    (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    buffer = SymmBuffer(
+    buffer = api.SymmBuffer(
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+        mma_type="fp4xfp4" if a4 else "fp8xfp4",
         route_weight_before_quant=numerics["route_weight_before_quant"],
         **model,
     )
@@ -291,11 +315,11 @@ def run(args, config, group):
     if args.timer or args.measure_timer or args.clock_align:
         torch.distributed.init_process_group("hccl")
     if (args.timer or args.measure_timer) and not buffer.timer_enabled:
-        raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
+        raise RuntimeError("Timer requires a compatible wheel built with DEEPEP_MEGAMOE_TIMER=ON")
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = api.transform_weights_for_mega_moe(*map(device_pair, raw), layout=layout)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -305,30 +329,45 @@ def run(args, config, group):
             config["seed"] + 100000,
             weight_bits=config["shared_weight_bits"],
         )
-        shared = transform_weights_for_mega_moe(
-            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True
+        shared = api.transform_weights_for_mega_moe(
+            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw),
+            layout=layout,
+            shared=True,
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
         if args.clock_align and select_call_backend(buffer, bs) != "mte":
             raise ValueError("Device clock alignment requires an MTE plan")
         if numerics["route_weight_before_quant"] and select_call_backend(buffer, bs) != "mte":
-            raise ValueError("DeepGEMM MXFP8 rounding requires the optimized MTE compute plan")
+            raise ValueError("DeepGEMM quantization requires the optimized MTE compute plan")
         case = rank_dir / f"bs_{bs}"
         case.mkdir()
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)
+        overrides = {}
         if args.input == "bf16":
-            activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
+            overrides["x"] = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
-            quantize = quantize_deepgemm if numerics["route_weight_before_quant"] else quantize_input
-            data, scale = quantize(x)
-            buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
-            buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
-            activation = None
+            # Quantize both paths directly from the same BF16 source. FP8
+            # round-tripping before FP4 changes the routed values and scales.
+            if a4:
+                data, scale = device_pair(quantize_deepgemm(x, fp4=True))
+                buffer.x_fp4[:bs].copy_(data)
+                buffer.x_fp4_sf[:bs].copy_(scale)
+            if not a4 or model["num_shared_experts"]:
+                quantize = quantize_deepgemm if numerics["route_weight_before_quant"] else quantize_input
+                data, scale = device_pair(quantize(x), fp8=True)
+                buffer.x[:bs].copy_(data)
+                buffer.x_sf[:bs].copy_(scale)
         buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
         buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
-        buffer.validate_inputs(bs, x=activation)
+        buffer.validate_inputs(bs, **overrides)
         buffer.prepare(bs)
+        routed = buffer.routed_mode
+        if routed != numerics["routed_mode"]:
+            raise RuntimeError(f"Prepared {routed} plan for requested {numerics['routed_mode']} at BS={bs}")
+        if bs == config["bs_values"][0]:
+            manifest.update(routed_mode=routed, routed_gmm1=routed, routed_gmm2=routed)
+            (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         (case / "resources.json").write_text(
             json.dumps(
                 dict(
@@ -344,14 +383,14 @@ def run(args, config, group):
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
-            fp8_fp4_mega_moe(
+            forward(
                 result,
                 *prepared,
                 buffer,
                 cumulative_local_expert_recv_stats=stats,
-                x=activation,
                 activation_clamp=numerics["activation_clamp"],
                 timer=timer,
+                **overrides,
                 **shared_kwargs,
             )
 
@@ -401,6 +440,14 @@ def run(args, config, group):
                 input_kind=args.input,
             )
             (case / "accuracy.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
+            if rank == 0 and numerics["route_weight_before_quant"]:
+                errors = [r["relative_rmse"] for r in reports if r["finite"]]
+                worst = f"{max(errors):.4%}" if len(errors) == world else "non-finite"
+                print(
+                    f"[ACCURACY] BS={bs} max_relative_rmse={worst} "
+                    f"initial_limit={DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}",
+                    flush=True,
+                )
             if not all(item["passed"] for item in reports):
                 raise AssertionError(f"BS={bs}: accuracy FAILED; see {case / 'accuracy.json'}")
             if rank == 0:

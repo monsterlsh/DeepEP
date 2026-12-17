@@ -1,0 +1,177 @@
+"""Exercise the Flash benchmark through the fused API boundary without an NPU."""
+
+import json
+from pathlib import Path
+import runpy
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from api_test_support import Tensor, quantized_backend as quantized_backend
+from deep_ep_experimental.megamoe import api, benchmark, golden, reference
+
+from . import EP, config_path
+
+
+def test_batch_plan_accepts_a4w4_override_and_rejects_unsupported_shapes(tmp_path, monkeypatch):
+    launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/batch_launch.py"))
+    monkeypatch.setenv("CONDA_BASE", "/opt/conda")
+    monkeypatch.setenv("CONDA_ENV", "test")
+    monkeypatch.setenv("ASCEND_ENV", "/opt/cann/set_env.sh")
+    monkeypatch.setenv("REMOTE_USER", "test")
+    for key in ("SHARED_CODE", "MASTER_PORT", "SHMEM_PORT", "SSH_AUTH", "SSH_PORT"):
+        monkeypatch.delenv(key, raising=False)
+    hosts = tmp_path / "hosts.json"
+    hosts.write_text(json.dumps(dict(hosts=[f"192.0.2.{i}" for i in range(1, 9)])), encoding="utf-8")
+
+    def plan(*options):
+        args = launcher["parse_args"]([
+            "--plan", "--hosts-file", str(hosts), "--config", "deepseek_v4_1",
+            "--numerics", "deepgemm-a4w4", "--bs-values", "1,1024", *options,
+        ])
+        return launcher["make_plan"](args)
+
+    assert plan()["config"]["numerics"] == "deepgemm-a4w4"
+    for opts in (("--ep-size", "32"), ("--bs-values", "1,1025"), ("--input", "bf16")):
+        with pytest.raises(ValueError, match="A4W4 requires"):
+            plan(*opts)
+
+
+@pytest.mark.parametrize("preset", ["deepgemm-a4w4", "deepgemm-a8w4"])
+def test_missing_routed_output_fails_even_with_correct_counts(tmp_path, monkeypatch, preset):
+    config = benchmark.load_config(config_path(384), "32", numerics=preset)
+    # Preserve EP, top-k, seeds and all BS=32 tokens. Smaller dense matrices keep
+    # the regression cheap and exhibit the same absolute-error blind spot.
+    config["model"].update(hidden=320, intermediate_hidden=320)
+    spec = golden.prepare(config, EP, 32, [0], tmp_path, input_kind="fp8", routing="skewed", workers=1)
+    expected, counts, _ = golden.load(tmp_path, spec, 0)
+    original = reference.expert_forward
+
+    def shared_only(x, w1, w2, **kwargs):
+        if kwargs["route_weight"] is not None:
+            return np.zeros_like(x)
+        return original(x, w1, w2, **kwargs)
+
+    monkeypatch.setattr(reference, "expert_forward", shared_only)
+    wrong, recv, _ = golden.generate(config, spec, [0], workers=1)[0]
+    np.testing.assert_array_equal(recv, counts)
+    assert golden.compare(wrong, expected)["passed"]
+    monkeypatch.setattr(Tensor, "numpy", lambda self: self.data, raising=False)
+    monkeypatch.setattr(Tensor, "float", lambda self: self, raising=False)
+
+    def check(values):
+        return benchmark.accuracy(
+            config, 0, EP, 32, Tensor(values, "float32"), Tensor(recv, "int32"), 0, "skewed",
+            Tensor(7 + 2 * recv, "int32"),
+            group=SimpleNamespace(all_gather=lambda report, stage: [report]),
+            golden_dir=tmp_path, input_kind="fp8",
+        )[0]
+
+    assert check(expected)["passed"]
+    report = check(wrong)
+    assert report["counts_equal"] and report["cumulative_counts_equal"]
+    assert report["relative_rmse"] > 0.2 > report["relative_rmse_limit"] == 0.02
+    assert not report["passed"] and "relative RMSE" in report["reason"]
+
+
+@pytest.mark.parametrize(
+    "experts,shared,prepared_mode",
+    [(384, 0, "a4w4"), (384, 1, "a4w4"), (448, 0, "a4w4"), (448, 1, "a4w4"), (448, 1, "a8w4")],
+)
+def test_native_a4w4_benchmark(backend, tmp_path, monkeypatch, experts, shared, prepared_mode):
+    config = benchmark.load_config(config_path(experts, shared), "3")
+    local = experts // EP
+    config.update(warmup=1, iters=1, alignment=dict(rows=1, cols=1, repeats=1))
+    args = SimpleNamespace(
+        input="fp8", routing="balanced", mode="perf", output_dir=tmp_path,
+        timer=False, timer_ranks=None, measure_timer=False, clock_align=False,
+        clock_align_lead_us=200000, check_tokens=0, relative_rmse=0.02,
+    )
+    group = api.StoreGroup(None, 0, EP, prefix="benchmark-test")
+    group.all_gather = lambda value, stage: [value] * EP
+    group.barrier = lambda stage: None
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    (tmp_path / "_build_info.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(benchmark, "files", lambda package: tmp_path)
+    torch = sys.modules["torch"]
+    torch.from_numpy = lambda x: Tensor(x, x.dtype.name)
+    torch.exp = lambda *args, **kwargs: None
+    torch.npu = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(Tensor, "npu", lambda self: self, raising=False)
+
+    copies = []
+
+    def copy(target, source):
+        assert target.dtype == source.dtype
+        copies.append(source.dtype)
+        np.copyto(target.data, source.data)
+
+    monkeypatch.setattr(Tensor, "copy_", copy, raising=False)
+    allocate = torch.empty
+    torch.empty = lambda shape, dtype, device: allocate(shape, dtype, "npu:0" if device == "npu" else device)
+
+    def empty_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
+        # Reserve shape-correct storage without materializing a full model.
+        return tuple(
+            (np.empty((experts, n, k * weight_bits // 8), np.uint8), np.empty((experts, n, k // 64, 2), np.uint8))
+            for n, k in ((2 * intermediate, hidden), (hidden, intermediate))
+        )
+
+    monkeypatch.setattr(reference, "make_weights", empty_weights)
+    calls = []
+
+    class Plan(backend.ext.Plan):
+        optimized_available = True
+        last_launched_backend = "mte"
+
+        def __init__(self, *args, is_a4w4):
+            assert is_a4w4 and args[13]  # route_weight_before_quant
+            super().__init__(*args)
+            self.is_a4w4 = prepared_mode == "a4w4"
+
+        def forward(self, *args):
+            calls.append(args)
+            return args[13], Tensor(np.zeros(local), "int32")
+
+    monkeypatch.setattr(backend.ext, "Plan", Plan)
+    monkeypatch.setattr(backend.ext, "buffer_size", lambda *args, **kwargs: 2 << 20)
+    monkeypatch.setattr(benchmark, "collect_profile", lambda *a, **kw: [dict(name="MegaMoE", duration_us=1)])
+    manifest = tmp_path / "rank_0/manifest.json"
+    if prepared_mode != "a4w4":
+        with pytest.raises(RuntimeError, match="Prepared a8w4 plan"):
+            benchmark.run(args, config, group)
+        assert not calls and not manifest.exists()
+        return
+
+    benchmark.run(args, config, group)
+    assert len(calls) == 1
+    launch = calls[0]
+    assert launch[4].shape == (local, 4608, 2560) and launch[5].shape == (local, 5120, 1152)
+    assert launch[6].shape == (local, 4608, 80, 2) and launch[7].shape == (local, 5120, 36, 2)
+    assert launch[4].dtype == launch[5].dtype == "uint8"
+    assert launch[6].dtype == launch[7].dtype == "float8_e8m0fnu"
+    assert launch[13].shape == (3, 5120)
+    assert launch[14:19] == (True, 10.0, None, None, False)
+    assert copies.count("float8_e4m3fn") == shared
+    if shared:
+        assert launch[9].shape == (1, 4608, 5120) and launch[10].shape == (1, 5120, 2304)
+        assert launch[11].shape == (1, 4608, 80, 2) and launch[12].shape == (1, 5120, 36, 2)
+        assert launch[9].dtype == launch[10].dtype == "float8_e4m3fn"
+        assert launch[11].dtype == launch[12].dtype == "float8_e8m0fnu"
+    else:
+        assert launch[9:13] == (None,) * 4
+    x, ids, weights = benchmark.inputs(config, 0, 3, world=EP)
+    np.testing.assert_array_equal(launch[2].data, ids)
+    np.testing.assert_array_equal(launch[3].data, weights)
+    for fp4 in ([True, False] if shared else [True]):
+        cols, scales = launch[-2:] if fp4 else launch[:2]
+        data, scale = reference.quantize_deepgemm(x, fp4=fp4)
+        np.testing.assert_array_equal(cols.data, data)
+        np.testing.assert_array_equal(scales.data, scale)
+    report = json.loads(manifest.read_text(encoding="utf-8"))
+    assert report["api"] == "fp4_fp4_mega_moe"
+    assert report["routed_mode"] == report["routed_gmm1"] == report["routed_gmm2"] == "a4w4"
+    assert report["shared_mode"] == ("a8w8" if shared else None)

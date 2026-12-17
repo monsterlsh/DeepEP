@@ -29,6 +29,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
+        OptimizedAscendTimerTileScope tileTimer(
+            gmmAddrInfo.timer, IsShared ? OptimizedAscendTimer::AIC_SHARED_GMM2 : OptimizedAscendTimer::AIC_GMM2,
+            mLoc, nLoc, Get<M_VALUE>(actualShape));
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
         // current tile's address calculation is not inserted into the compute critical path.
@@ -191,17 +194,18 @@ __aicore__ inline void RunGmm2A8W8(const GmmExecutionConfig& gmmConfig, const GM
                                    uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
                                    int32_t* gmTileSequence = nullptr)
 {
-    if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-        gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
-        RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true, Gmm1TileM,
-                       IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
-            problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
-            allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
-    } else {
-        RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false, Gmm1TileM,
-                       IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
-            problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
-            allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+    if constexpr (PackedElementTraits<GenericElementA>::ELEMENTS_PER_BYTE == 1U) {
+        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+            RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true, Gmm1TileM,
+                           IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
+                problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+                allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+            return;
+        }
     }
+    RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false, Gmm1TileM,
+                   IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
+        problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+        allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
 }
 }  // namespace MegaMoeOptimizedImpl

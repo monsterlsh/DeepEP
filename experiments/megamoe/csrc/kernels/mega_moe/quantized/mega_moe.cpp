@@ -23,7 +23,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false>
+template <bool IsA8W4, bool FuseGateUp = false, bool IsA4W4 = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -31,13 +31,20 @@ __schedmode__(1) __global__
                                                  GM_ADDR shared_weight2, GM_ADDR shared_weight_scales1,
                                                  GM_ADDR shared_weight_scales2, GM_ADDR y, GM_ADDR expert_token_nums,
                                                  GM_ADDR workspace, GM_ADDR timer, MegaMoeOptimizedTilingData tiling,
-                                                 uint64_t ffts_addr, bool compute_replay)
+                                                 uint64_t ffts_addr, bool compute_replay, GM_ADDR shared_x, GM_ADDR shared_sf)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
     util_set_ffts_config(ffts_addr);
     constexpr int32_t kDispatchE4M3 = 4;
-    if constexpr (IsA8W4) {
+    if constexpr (IsA4W4) {
+        MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t,
+                                              MegaMoeOptimizedImpl::E2M1_QUANT> op;
+        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
+                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+                workspace, &tiling, nullptr, shared_x, shared_sf, timer);
+        op.Process();
+    } else if constexpr (IsA8W4) {
         MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, FuseGateUp>
             op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
@@ -60,10 +67,18 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
     uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
     uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
-    const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay)
+    const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay, uint8_t* x_fp4, uint8_t* x_fp4_sf)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeOptimizedTilingData*>(tiling_host);
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "MegaMoE tiling ABI changed");
+    if (tiling.groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A4W4) {
+        if (!x_fp4 || !x_fp4_sf || compute_replay) throw std::invalid_argument("Invalid A4W4 input");
+        mega_moe_optimized_kernel<false, false, true><<<block_dim, ub_bytes, stream>>>(
+            context, x_fp4, x_fp4_sf, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+            shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+            workspace, timer, tiling, ffts_addr, false, x, x_scales);
+        return;
+    }
     if (is_a8w4) {
         using MegaMoeOptimizedImpl::Aiv1ResidentUbLayout;
         static_assert(Aiv1ResidentUbLayout::MetaWords == MegaMoeOptimizedImpl::META_INFO_SIZE &&
@@ -89,11 +104,11 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, compute_replay);
+            workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr);
     } else {
         mega_moe_optimized_kernel<false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, compute_replay);
+            workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr);
     }
 }
