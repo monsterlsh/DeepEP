@@ -130,8 +130,7 @@ int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int6
 // Initialize only once per collective SymmBuffer, never on a BS-specific plan change.
 void init_combine_banks(uint64_t address, int64_t bytes, int64_t world, int64_t experts, int64_t tokens, bool is_a4w4)
 {
-    TORCH_CHECK(address && (world == 8 || world == 16 || world == 32 || world == 64) &&
-                    (experts * world == 384 || experts * world == 448) && tokens >= 1 && tokens <= 1024,
+    TORCH_CHECK(address && IsFlashExpertPartition(world, experts) && tokens >= 1 && tokens <= 1024,
                 "Invalid Flash window geometry");
     const optimized::PeermemSizeParams params{tokens, 6, 5120, experts, world, 2, is_a4w4 ? 2U : 1U};
     const int64_t bank = tokens * 6 * 5120 * 2;

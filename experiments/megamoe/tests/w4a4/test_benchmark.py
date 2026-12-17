@@ -11,8 +11,9 @@ import pytest
 
 from api_test_support import Tensor, quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, benchmark, golden, reference
+from deep_ep_experimental.megamoe.backend import mte_config_supported
 
-from . import EP, config_path
+from . import EP, EXPERTS, config_path
 
 
 def test_batch_plan_accepts_a4w4_override_and_rejects_unsupported_shapes(tmp_path, monkeypatch):
@@ -24,24 +25,63 @@ def test_batch_plan_accepts_a4w4_override_and_rejects_unsupported_shapes(tmp_pat
     for key in ("SHARED_CODE", "MASTER_PORT", "SHMEM_PORT", "SSH_AUTH", "SSH_PORT"):
         monkeypatch.delenv(key, raising=False)
     hosts = tmp_path / "hosts.json"
-    hosts.write_text(json.dumps(dict(hosts=[f"192.0.2.{i}" for i in range(1, 9)])), encoding="utf-8")
 
     def plan(*options):
         args = launcher["parse_args"]([
             "--plan", "--hosts-file", str(hosts), "--config", "deepseek_v4_1",
             "--numerics", "deepgemm-a4w4", "--bs-values", "1,1024", *options,
         ])
+        hosts.write_text(json.dumps(dict(hosts=[f"192.0.2.{i + 1}" for i in range(args.ep_size // 8)])),
+                         encoding="utf-8")
         return launcher["make_plan"](args)
 
     assert plan()["config"]["numerics"] == "deepgemm-a4w4"
-    for opts in (("--ep-size", "32"), ("--bs-values", "1,1025"), ("--input", "bf16")):
+    for world in (8, 16, 24, 32, 48, 64, 96, 128):
+        assert len(plan("--ep-size", str(world))["hosts"]) * 8 == world
+    with pytest.raises(ValueError, match="divisible"):
+        plan("--ep-size", "128", "--config", str(config_path(448)))
+    for opts in (("--bs-values", "1,1025"), ("--input", "bf16")):
         with pytest.raises(ValueError, match="A4W4 requires"):
             plan(*opts)
 
 
+@pytest.mark.parametrize("experts", [384, 448])
+@pytest.mark.parametrize("shared", [0, 1])
+def test_native_a4w4_expert_partition(experts, shared):
+    for world in range(1, 130):
+        supported = mte_config_supported(world, experts, 1024, 6, 5120, 2304, "fp4xfp4", shared)
+        assert supported == (2 <= world <= 128 and experts % world == 0 and experts // world <= 128)
+    assert not mte_config_supported(8, 48, 1024, 6, 5120, 2304, "fp4xfp4", shared)
+    assert not mte_config_supported(8, experts, 1025, 6, 5120, 2304, "fp4xfp4", shared)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a4w4_contiguous_nchw_scale_upload(backend, monkeypatch, shared):
+    weight = Tensor(np.zeros((1, 4, 64 if shared else 32)), "float8_e4m3fn" if shared else "uint8")
+    scale = Tensor(np.arange(8).reshape(1, 4, 1, 2), "float8_e8m0fnu")
+    scale.npu_format = 0
+    casts = []
+
+    def cast(t, fmt):
+        casts.append((t.dtype, fmt))
+        return t.clone()
+
+    monkeypatch.setattr(sys.modules["torch_npu"], "npu_format_cast", cast)
+    _, prepared = api._native_nd_pair((weight, scale), shared)
+    assert casts == [("uint8", 2)] and prepared.dtype == "float8_e8m0fnu"
+    np.testing.assert_array_equal(prepared.data, scale.data)
+    scale.npu_format = 29
+    with pytest.raises(ValueError, match="contiguous ND"):
+        api._native_nd_pair((weight, scale), shared)
+    scale.npu_format = 0
+    with pytest.raises(ValueError, match="contiguous ND"):
+        api._native_nd_pair((weight, scale.transpose(1, 3)), shared)
+    assert len(casts) == 1
+
+
 @pytest.mark.parametrize("preset", ["deepgemm-a4w4", "deepgemm-a8w4"])
 def test_missing_routed_output_fails_even_with_correct_counts(tmp_path, monkeypatch, preset):
-    config = benchmark.load_config(config_path(384), "32", numerics=preset)
+    config = benchmark.load_config(config_path(EXPERTS[0]), "32", numerics=preset)
     # Preserve EP, top-k, seeds and all BS=32 tokens. Smaller dense matrices keep
     # the regression cheap and exhibit the same absolute-error blind spot.
     config["model"].update(hidden=320, intermediate_hidden=320)
@@ -78,7 +118,7 @@ def test_missing_routed_output_fails_even_with_correct_counts(tmp_path, monkeypa
 
 @pytest.mark.parametrize(
     "experts,shared,prepared_mode",
-    [(384, 0, "a4w4"), (384, 1, "a4w4"), (448, 0, "a4w4"), (448, 1, "a4w4"), (448, 1, "a8w4")],
+    [(e, s, "a4w4") for e in EXPERTS for s in (0, 1)] + [(EXPERTS[-1], 1, "a8w4")],
 )
 def test_native_a4w4_benchmark(backend, tmp_path, monkeypatch, experts, shared, prepared_mode):
     config = benchmark.load_config(config_path(experts, shared), "3")
@@ -93,7 +133,8 @@ def test_native_a4w4_benchmark(backend, tmp_path, monkeypatch, experts, shared, 
     group.all_gather = lambda value, stage: [value] * EP
     group.barrier = lambda stage: None
     monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    local_world = max(n for n in range(1, 9) if EP % n == 0)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local_world))
     (tmp_path / "_build_info.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(benchmark, "files", lambda package: tmp_path)
     torch = sys.modules["torch"]

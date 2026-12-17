@@ -231,16 +231,13 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
     is_a4w4_ = is_a4w4;
-    TORCH_CHECK(!(early_reduce || wave_groups || dispatch_slots) || (backend == "mte" && route_weight_before_quant && !variable_token_counts &&
-                    local_rank < 0 && is_a8w4 && topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
-                    (world == 8 || world == 16 || world == 32 || world == 64) && shared_experts <= 1 &&
-                    max_tokens <= 1024 && (experts * world == 384 || experts * world == 448)),
-                "Tuning requires a fixed-length Flash plan");
-    TORCH_CHECK(!is_a4w4 || (is_a8w4 && backend == "mte" && route_weight_before_quant &&
-                            !variable_token_counts && local_rank < 0 && world == 64 && topk == 6 &&
-                            example.size(1) == 5120 && intermediate == 2304 && max_tokens <= 1024 &&
-                            (experts == 6 || experts == 7) && shared_experts <= 1),
-                "Native A4W4 requires Flash EP64, H5120 I2304 K6 E384/448, S0/1, fixed BS <= 1024");
+    const bool flash_plan = is_a8w4 && backend == "mte" && route_weight_before_quant && !variable_token_counts &&
+                            local_rank < 0 && topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
+                            max_tokens <= 1024 && shared_experts <= 1 && IsFlashExpertPartition(world, experts);
+    TORCH_CHECK(!(early_reduce || wave_groups || dispatch_slots) || flash_plan,
+                "Tuning requires a fixed-length Flash plan with evenly sharded E384/448");
+    TORCH_CHECK(!is_a4w4 || flash_plan,
+                "Native A4W4 requires H5120 I2304 K6 E384/448 evenly sharded, S0/1, fixed BS <= 1024");
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
         urma_plan_ =

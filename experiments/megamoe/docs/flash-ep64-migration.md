@@ -16,9 +16,10 @@ Flash 推理使用 H=5120、I=2304、K=6、E=384 或 448、S=0 或 1。S=1 时�
 | part6 | [BF16 归约](../csrc/kernels/mega_moe/quantized/stage/mega_moe_unpermute.hpp) | 默认关闭。一个 buffer 初始化两个接收区，每轮交替使用。扫描每个 BF16 lane，在首个缺行或共享专家未就绪的 token 处停止，原输出同步后仅处理剩余行。仍须回收队列和重置哨兵 |
 | part7 | [调度配置](../csrc/plan_optimized.cpp) | 根据路由精度、EP、E、S、BS 加载实测配置。限制 Dispatch 槽数在已批准的 UB 预算内。没有实测参数时保留原策略 |
 | part8 | [连续复用](../tests/w4a4/reuse_ep64.py) | 69 轮，独立 MTE 输出作对照，交替输入、BS 和延迟 rank，逐轮检查结果及累计计数 |
-| part9 | [同源两行搬运](../csrc/kernels/mega_moe/quantized/stage/mega_moe_dispatch_dma.hpp) | EP64 固定形状，确认同源、同专家、同 M256 且有两个相邻槽才发二维 DMA。分开保存两行路由及权重，不能跨环尾 |
+| part9 | [同源两行搬运](../csrc/kernels/mega_moe/quantized/stage/mega_moe_dispatch_dma.hpp) | 按实际 EP 计算分片，确认同源、同专家、同 M256 且有两个相邻槽才发二维 DMA。分开保存两行路由及权重，不能跨环尾 |
 | part10 | [融合 RMSNorm](../csrc/kernels/mega_moe/quantized/stage/mega_moe_combine_rms.hpp) | 可选 BF16 权重。先将归约结果舍入 BF16，再以 FP32 计算平方和。提前完成与同步后完成的输出共用同一实现 |
 | part11 | [MegaMHC](../python/deep_ep_experimental/megamoe/mhc.py) | 提供四路 mHC、Sinkhorn、RMSNorm 和双量化 Torch 实现。调用方也可让已有的融合生产者直接写入缓冲区 |
+| part12 | [多 EP 适配和 EP8 记录](flash-ep8-validation.md) | 根据实际 EP 分片。E8M0 四维 NCHW 以字节转 ND。双行 DMA 传输改用字节视图，避免毕昇对低精度标量 pad 的限制。64 个对端专用队列仍保留原保护条件 |
 
 ## 原生 A4W4 的接口约定
 

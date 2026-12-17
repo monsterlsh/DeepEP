@@ -39,7 +39,8 @@ def select_hosts(config, ep, master=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
+    parser.add_argument("--ep-size", type=int, choices=range(8, 129, 8), default=64,
+                        help="Eight ranks per host, up to 128 ranks")
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
@@ -124,22 +125,21 @@ def make_plan(args):
         raise ValueError("BS values must be distinct integers in [1,65536]")
     model = config["model"]
     if model["num_experts"] % args.ep_size:
-        raise ValueError("Global experts must divide EP size")
+        raise ValueError("Global expert count must be divisible by EP size")
     if preset != "legacy" and model["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
         raise ValueError("DeepGEMM requires A8W8 shared experts")
     if preset == "deepgemm-a4w4":
         if args.input != "fp8":
             raise ValueError("A4W4 requires --input fp8 (prequantized FP4 routed and FP8 shared inputs)")
         if (
-            args.ep_size != 64
-            or model["hidden"] != 5120
+            model["hidden"] != 5120
             or model["intermediate_hidden"] != 2304
             or model["num_experts"] not in (384, 448)
             or model["num_topk"] != 6
             or model["num_shared_experts"] not in (0, 1)
             or max(batches) > 1024
         ):
-            raise ValueError("A4W4 requires EP64, H5120, I2304, E384/448, K6, S0/1 and BS in [1,1024]")
+            raise ValueError("A4W4 requires H5120, I2304, E384/448, K6, S0/1 and BS in [1,1024]")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port

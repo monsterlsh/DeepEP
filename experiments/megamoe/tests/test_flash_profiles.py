@@ -20,13 +20,14 @@ def test_exact_profile_selection(routed, bs):
 
 
 @pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
-def test_tuned_plan_and_bank_lifetime(backend, monkeypatch, mma):
+@pytest.mark.parametrize("world", [8, 24, 64, 128])
+def test_tuned_plan_and_bank_lifetime(backend, monkeypatch, mma, world):
     class Group(backend.dist.ProcessGroup):
         def size(self):
-            return 64
+            return world
 
     monkeypatch.setattr(backend.dist, "get_world_size", lambda group: group.size())
-    monkeypatch.setattr(backend.dist, "all_gather_object", lambda dst, val, **kw: dst.__setitem__(slice(None), [val]*64))
+    monkeypatch.setattr(backend.dist, "all_gather_object", lambda dst, val, **kw: dst.__setitem__(slice(None), [val] * world))
     init = []
     plans = []
     monkeypatch.setattr(backend.ext, "buffer_size", lambda *args, **kw: 160 << 20)
@@ -44,7 +45,7 @@ def test_tuned_plan_and_bank_lifetime(backend, monkeypatch, mma):
     try:
         for bs in (32, 1024, 32):
             buf.prepare(bs)
-        assert init == [(4096, 160 << 20, 64, 6, 1024, mma == "fp4xfp4")]
+        assert init == [(4096, 160 << 20, world, 384 // world, 1024, mma == "fp4xfp4")]
         assert len(plans) == 2
         for plan in plans:
             assert plan["early_reduce"] and plan["wave_groups"] == 4 and plan["dispatch_slots"] == 3

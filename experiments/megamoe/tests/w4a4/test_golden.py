@@ -1,4 +1,4 @@
-"""EP64 CPU checks. Keep all ranks and routes, reduce H/I only for the dense matmuls."""
+"""CPU checks. Keep all ranks and routes, reduce H/I only for the dense matmuls."""
 
 import numpy as np
 import pytest
@@ -70,14 +70,14 @@ def test_flash_ep64_golden(experts, bs, routed, shared):
     spec = golden.contract(cfg, EP, bs, "fp8", "balanced", 3)
     assert spec["routed_mode"] == routed and spec["route_weight_before_quant"]
     assert spec["activation_clamp"] == 10
-    ranks = [63, 0]
+    ranks = [EP - 1, 0]
     generated = golden.generate(cfg, spec, ranks, workers=1, chunk_tokens=2)
     local = experts // EP
     base, extra = divmod(bs * 6, local)
     for rank in ranks:
         output, counts, selected = generated[rank]
         np.testing.assert_array_equal(selected, [0, (bs - 1) // 2, bs - 1])
-        # All 64 sources contribute to counts, even when only three outputs are sampled.
+        # All sources contribute to counts, even when only three outputs are sampled.
         np.testing.assert_array_equal(counts, base + (np.arange(local) < extra))
         np.testing.assert_array_equal(output, expected_output(cfg, rank, bs, "balanced", selected))
 
@@ -85,16 +85,17 @@ def test_flash_ep64_golden(experts, bs, routed, shared):
 @pytest.mark.parametrize("routing", ["random", "skewed"])
 @pytest.mark.parametrize("routed,shared", SCENARIOS.values(), ids=SCENARIOS.keys())
 def test_full_tokens_with_hot_or_empty_experts(routing, routed, shared):
-    cfg = load_config(config_path(448, shared), "8", numerics=f"deepgemm-{routed}")
+    cfg = load_config(config_path(EXPERTS[-1], shared), "8", numerics=f"deepgemm-{routed}")
     cfg["model"].update(hidden=64, intermediate_hidden=64)
     spec = golden.contract(cfg, EP, 8, "fp8", routing, 0)
-    results = golden.generate(cfg, spec, [0, 63], workers=2, chunk_tokens=3)
-    for rank in (0, 63):
+    results = golden.generate(cfg, spec, [0, EP - 1], workers=2, chunk_tokens=3)
+    for rank in (0, EP - 1):
         output, counts, selected = results[rank]
         np.testing.assert_array_equal(selected, np.arange(8))
         np.testing.assert_array_equal(output, expected_output(cfg, rank, 8, routing, selected))
         if routing == "skewed":
-            np.testing.assert_array_equal(counts, [EP * 8] * 6 + [0] if rank == 0 else np.zeros(7))
+            expert_ids = rank * len(counts) + np.arange(len(counts))
+            np.testing.assert_array_equal(counts, (expert_ids < 6) * EP * 8)
 
 
 def test_shared_contribution_and_cache_isolation(monkeypatch, tmp_path):
@@ -109,7 +110,7 @@ def test_shared_contribution_and_cache_isolation(monkeypatch, tmp_path):
     paths = set()
     expected_shared = {}
     for routed, shared in SCENARIOS.values():
-        cfg = load_config(config_path(384, shared), "1", numerics=f"deepgemm-{routed}")
+        cfg = load_config(config_path(EXPERTS[0], shared), "1", numerics=f"deepgemm-{routed}")
         cfg["model"].update(hidden=64, intermediate_hidden=64)
         spec = golden.contract(cfg, EP, 1, "fp8", "balanced", 0)
         paths.add(golden.cache_path(tmp_path, spec, 0))
@@ -117,13 +118,17 @@ def test_shared_contribution_and_cache_isolation(monkeypatch, tmp_path):
         if shared and not expected_shared:
             raw = reference.make_weights(1, 64, 64, cfg["seed"] + 100000, weight_bits=8)
             w1, w2 = (reference.unpack_weight(pair, weight_bits=8)[0] for pair in raw)
+            # Match the Golden's batched matmul shape so the independent
+            # projection uses the same reduction order at BF16 rounding ties.
+            x = np.concatenate([inputs(cfg, rank, 1, world=EP)[0] for rank in range(EP)])
+            shared_rows = projection(x, w1, w2)
             for rank in range(EP):
-                x, _, _ = inputs(cfg, rank, 1, world=EP)
-                expected_shared[rank] = projection(x, w1, w2)
+                expected_shared[rank] = shared_rows[rank : rank + 1]
                 assert expected_shared[rank].any()
         assert set(result) == set(range(EP))
         for rank, (output, counts, _) in result.items():
-            np.testing.assert_array_equal(counts, np.ones(6))
+            base, extra = divmod(6, EXPERTS[0] // EP)
+            np.testing.assert_array_equal(counts, base + (np.arange(len(counts)) < extra))
             if shared:
                 np.testing.assert_array_equal(output, expected_shared[rank])
             else:

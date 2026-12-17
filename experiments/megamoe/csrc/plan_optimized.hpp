@@ -13,6 +13,13 @@ namespace deepep::megamoe {
 
 struct PlatformInfo;
 
+// The plan and both Combine banks receive the local expert count.
+constexpr bool IsFlashExpertPartition(int64_t world, int64_t local_experts)
+{
+    return world >= 2 && world <= 128 && local_experts >= 1 && local_experts <= 128 &&
+           (world * local_experts == 384 || world * local_experts == 448);
+}
+
 struct OptimizedPlan {
     std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> tiling;
     int64_t workspace_bytes;

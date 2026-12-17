@@ -157,7 +157,7 @@ class SymmBuffer:
                 raise ValueError("dispatch_slots must be 0 (automatic) or 2..6")
             tune = early_reduce or wave_groups or dispatch_slots
             if type(early_reduce) is not bool or (tune and not (
-                    size in (8, 16, 32, 64) and num_experts in (384, 448) and num_topk == 6
+                    num_experts in (384, 448) and num_topk == 6
                     and num_max_tokens_per_rank <= 1024 and hidden == 5120 and intermediate_hidden == 2304
                     and mma_type in ("fp8xfp4", "fp4xfp4") and num_shared_experts <= 1
                     and route_weight_before_quant and not variable_token_counts and activation == "swiglu")):
@@ -199,7 +199,8 @@ class SymmBuffer:
                 if hidden % 64 or intermediate_hidden % 128:
                     raise ValueError("hidden must be divisible by 64; intermediate_hidden by 128")
                 if mma_type == "fp4xfp4" and (not mte_capable or not route_weight_before_quant):
-                    raise ValueError("A4W4 requires EP64 E384/448 H5120 I2304 K6 S0/1, fixed BS <= 1024 "
+                    raise ValueError("A4W4 requires E384/448 evenly sharded (1-128 experts per rank), "
+                                     "H5120 I2304 K6 S0/1, fixed BS <= 1024 "
                                      "and route_weight_before_quant=True")
                 if not mte_capable and not urma_ok:
                     if hidden < 1024 or intermediate_hidden > 4096:
@@ -1027,6 +1028,10 @@ def _native_nd_pair(pair, shared):
     dtype = torch.float8_e4m3fn if shared else torch.uint8
     if weight.ndim != 3 or weight.dtype != dtype or scale.dtype != torch.float8_e8m0fnu:
         raise TypeError("Expected ND packed FP4 routed or FP8 shared weights with E8M0 scales")
+    # torch_npu can label a contiguous [E,N,K/64,2] upload as NCHW.
+    # Cast the underlying bytes before reinterpreting the E8M0 exponents.
+    if scale.ndim == 4 and scale.is_contiguous() and torch_npu.get_npu_format(scale) == 0:
+        scale = torch_npu.npu_format_cast(scale.view(torch.uint8), 2).view(torch.float8_e8m0fnu)
     if any(not t.is_contiguous() or torch_npu.get_npu_format(t) != 2 for t in (weight, scale)):
         raise ValueError("Native ND weights and scales must be contiguous ND tensors")
     e, n, width = weight.shape

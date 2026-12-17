@@ -1,9 +1,9 @@
-r"""EP64 Flash window reuse regression. Run with torchrun on each of eight hosts.
+r"""Flash window reuse regression. The EP size comes from torchrun.
 
 Use an installed MegaMoE wheel and a separate, unused SHMEM port, for example:
 
     export DEEPEP_SHMEM_ENDPOINT=tcp://${MASTER_ADDR}:26733
-    torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+    torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
         --master-addr="$MASTER_ADDR" --master-port=29654 --max-restarts=0 \
         experiments/megamoe/tests/w4a4/reuse_ep64.py --matrix --combine-transport auto
 
@@ -24,7 +24,6 @@ import numpy as np
 from deep_ep_experimental.megamoe import api, benchmark, reference
 from deep_ep_experimental.megamoe.validation import collective_check
 
-EP = 64
 EXPERTS = (384, 448)
 MODES = ("a4w4", "a8w4")
 
@@ -53,10 +52,12 @@ def configuration(experts, shared, mode):
     return benchmark.load_config(path, "1,256,257", numerics=f"deepgemm-{mode}")
 
 
-def late_source(experts):
-    # Match flash_count_test.cpp::CheckEp64LateSource. With stride 8 these
-    # source rows start in the tail left inactive by dense prefill.
-    return experts // 8
+def late_source(experts, world):
+    # The first padded source row beyond the dense table is rank 48/56
+    # on EP64. On EP8 the stride is exact, so delay the last valid rank.
+    local = experts // world
+    stride = (local + 7) // 8 * 8
+    return min(world - 1, (experts + stride - 1) // stride)
 
 
 def device_pair(torch, pair, *, fp8):
@@ -64,7 +65,7 @@ def device_pair(torch, pair, *, fp8):
     return (data.view(torch.float8_e4m3fn) if fp8 else data), scale.view(torch.float8_e8m0fnu)
 
 
-def prepare_weights(torch, config, rank, a4):
+def prepare_weights(torch, config, rank, a4, world):
     model = config["model"]
     layout = "a4w4_nd" if a4 else "auto"
 
@@ -76,7 +77,7 @@ def prepare_weights(torch, config, rank, a4):
             *(device_pair(torch, pair, fp8=shared) for pair in raw), shared=shared, layout=layout
         )
 
-    routed = prepare(model["num_experts"] // EP, config["seed"] + rank, False)
+    routed = prepare(model["num_experts"] // world, config["seed"] + rank, False)
     extra = {}
     if model["num_shared_experts"]:
         first, second = prepare(1, config["seed"] + 100000, True)
@@ -84,14 +85,15 @@ def prepare_weights(torch, config, rank, a4):
     return routed, extra
 
 
-def receive_counts(histograms, rank):
+def receive_counts(histograms, rank, world):
     # Exchange only route histograms, never activations or outputs.
     counts = np.asarray(histograms, dtype=np.int64)
-    if counts.shape[:2] != (EP, len(CASES)) or counts.ndim != 3 or counts.shape[2] not in EXPERTS:
-        raise ValueError(f"Incomplete EP64 routing histograms: {counts.shape}")
+    if (counts.shape[:2] != (world, len(CASES)) or counts.ndim != 3
+            or counts.shape[2] not in EXPERTS or counts.shape[2] % world):
+        raise ValueError(f"Incomplete EP{world} routing histograms: {counts.shape}")
     if np.any(counts < 0) or not np.all(counts.sum(axis=2) == [case.bs * 6 for case in CASES]):
         raise ValueError("Invalid source route count")
-    local = counts.shape[2] // EP
+    local = counts.shape[2] // world
     return dict(zip(CASES, counts.sum(axis=0)[:, rank * local : (rank + 1) * local]))
 
 
@@ -101,7 +103,7 @@ def prepare_inputs(torch, config, group, a4):
     payloads, histograms = {}, []
     for case in CASES:
         seed = config["seed"] + case.seed_offset
-        x, ids, weights = benchmark.inputs(dict(config, seed=seed), rank, case.bs, case.routing, world=EP)
+        x, ids, weights = benchmark.inputs(dict(config, seed=seed), rank, case.bs, case.routing, world=group.size())
         histograms.append(np.bincount(ids.ravel(), minlength=model["num_experts"]).tolist())
         values = dict(topk_idx=torch.from_numpy(ids).npu(), topk_weights=torch.from_numpy(weights).npu())
         if a4:
@@ -110,7 +112,7 @@ def prepare_inputs(torch, config, group, a4):
         if not a4 or model["num_shared_experts"]:
             values["x"], values["x_sf"] = device_pair(torch, reference.quantize_deepgemm(x), fp8=True)
         payloads[case] = values
-    return payloads, receive_counts(group.all_gather(histograms, "reuse source counts"), rank)
+    return payloads, receive_counts(group.all_gather(histograms, "reuse source counts"), rank, group.size())
 
 
 def verify_round(index, case, output, expected, stats, cumulative):
@@ -130,7 +132,9 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
     settings = benchmark.numerical_settings(config)
     a4 = settings["routed_mode"] == "a4w4"
     forward = api.fp4_fp4_mega_moe if a4 else api.fp8_fp4_mega_moe
-    routed, extra = prepare_weights(torch, config, rank, a4)
+    world = group.size()
+    delayed = late_source(experts, world)
+    routed, extra = prepare_weights(torch, config, rank, a4, world)
     payloads, counts = prepare_inputs(torch, config, group, a4)
     isolated = {}
 
@@ -140,7 +144,7 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
             group,
             **model,
             num_max_tokens_per_rank=CAPACITY,
-            ranks_per_node=8,
+            ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", "8")),
             mma_type="fp4xfp4" if a4 else "fp8xfp4",
             route_weight_before_quant=True,
             combine_transport=selected_transport,
@@ -159,7 +163,7 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
             buffer.prepare(case.bs)
             if buffer.routed_mode != settings["routed_mode"]:
                 raise RuntimeError(f"Unexpected prepared precision {buffer.routed_mode}")
-        stats = torch.full((experts // EP,), 7, device="npu", dtype=torch.int32)
+        stats = torch.full((experts // world,), 7, device="npu", dtype=torch.int32)
         snapshots = []
         torch.npu.synchronize()
         group.barrier("reuse session ready")
@@ -169,7 +173,7 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
             if reuse and index in DELAYED_ROUNDS:
                 torch.npu.synchronize()
                 group.barrier(f"before late source round={index}")
-                if rank == late_source(experts):
+                if rank == delayed:
                     time.sleep(late_ms / 1000)
             forward(
                 out,
@@ -190,7 +194,7 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
         if selected_transport != "auto" and queues != (selected_transport == "hybrid"):
             raise AssertionError(f"Requested {selected_transport}, peer_queues_reserved={queues}")
 
-        cumulative = np.full(experts // EP, 7, dtype=np.int64)
+        cumulative = np.full(experts // world, 7, dtype=np.int64)
         for index, (case, (out, recv)) in enumerate(zip(rounds, snapshots)):
             cumulative += counts[case]
             output = out.float().cpu().numpy()
@@ -202,13 +206,13 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
     for case in CASES:
         session((case,), reuse=False)
     if rank == 0:
-        print(f"[REUSE] running {len(ROUNDS)} calls, late rank={late_source(experts)}", flush=True)
+        print(f"[REUSE] running {len(ROUNDS)} calls, late rank={delayed}", flush=True)
     queues = session(ROUNDS, reuse=True)
     group.barrier("reuse all ranks verified")
     return dict(
-        passed=True, ep_size=EP, model=model, routed_mode=settings["routed_mode"], combine_transport=transport,
+        passed=True, ep_size=world, model=model, routed_mode=settings["routed_mode"], combine_transport=transport,
         peer_queues_reserved=queues, isolated_mte_inputs=len(isolated), rounds=len(ROUNDS),
-        checked_tokens_per_rank=sum(case.bs for case in ROUNDS), late_rank=late_source(experts),
+        checked_tokens_per_rank=sum(case.bs for case in ROUNDS), late_rank=delayed,
         late_ms=late_ms, early_reduce=early_reduce, delayed_rounds_zero_based=DELAYED_ROUNDS,
     )
 
@@ -237,8 +241,14 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    if int(os.environ.get("WORLD_SIZE", 0)) != EP or int(os.environ.get("LOCAL_WORLD_SIZE", 0)) != 8:
-        raise RuntimeError("Use torchrun with 8 nodes and 8 workers per node")
+    world = int(os.environ.get("WORLD_SIZE", 0))
+    local = int(os.environ.get("LOCAL_WORLD_SIZE", 0))
+    if not (2 <= world <= 128 and 1 <= local <= world and world % local == 0):
+        raise RuntimeError("Use torchrun with 2-128 ranks and equal ranks per node")
+    valid = [s for s in args.scenarios if s[0] % world == 0 and s[0] // world <= 128]
+    if not valid:
+        raise ValueError(f"No selected model can shard its experts across EP{world}")
+    args.scenarios = valid
     import torch
     import torch_npu  # noqa: F401
 

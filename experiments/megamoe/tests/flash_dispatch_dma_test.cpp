@@ -33,7 +33,8 @@ struct Params {
 uint64_t CalcDispatchRouteIndexAlignSize(Tiling*) { return 4096U; }
 bool FlashCompactPair(const Tiling* t)
 {
-    return t->bs <= 256 && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && t->sharedExpertNum == 1;
+    return t->epWorldSize == 64 && t->bs <= 256 && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+           t->sharedExpertNum == 1;
 }
 namespace AscendC {
 using TEventID = uint32_t;
@@ -110,11 +111,12 @@ template <class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, Cop
 #include "kernels/mega_moe/quantized/stage/mega_moe_dispatch_dma.hpp"
 using namespace MegaMoeOptimizedImpl;
 
-void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs)
+void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs, uint32_t world)
 {
     Tiling t{};
     t.bs = bs;
-    t.moeExpertPerRank = slots % 2 ? 7 : 6;
+    t.epWorldSize = world;
+    t.moeExpertPerRank = (slots % 2 ? 448U : 384U) / world;
     t.sharedExpertNum = shared;
     t.topkWeightsPrefetch = weights;
     t.groupedMatmulMode = fp4 ? GROUPED_MATMUL_MODE_A4W4 : GROUPED_MATMUL_MODE_A8W4;
@@ -125,9 +127,10 @@ void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs)
     std::vector<int32_t> routes(128 * 1024, -1), counts(512), meta(600 * 8, -1);
     std::vector<uint8_t> data(600 * payload, 0xcd), scales(600 * 160, 0xcd);
     std::vector<uint8_t> src(2 * bs * stride);
-    GM_ADDR windows[64]{};
+    std::vector<GM_ADDR> windows(world);
+    const uint32_t other = world - 1;
     windows[3] = src.data();
-    windows[47] = src.data() + bs * stride;
+    windows[other] = src.data() + bs * stride;
     Params p{&t, {src.data(), src.data(), reinterpret_cast<GM_ADDR>(routes.data()), reinterpret_cast<GM_ADDR>(counts.data())},
              {reinterpret_cast<GM_ADDR>(meta.data()), data.data(), scales.data()}};
     const auto config = CreateTokenDispatchConfig(p, record);
@@ -144,12 +147,12 @@ void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs)
     const uint32_t fence = 4096 + slots * stride;
     std::memset(ub + fence, 0x5a, 32);
     scratch.metaInfoTensor = {TPosition::VECCALC, fence + 32, uint32_t(slots * 8)};
-    scratch.cumsumInfoTensor.SetValue(63, 3);  // Expert 1 begins at global row 3.
+    scratch.cumsumInfoTensor.SetValue(world - 1, 3);  // Expert 1 begins at global row 3.
     DispatchCopyProgress progress{};
     std::vector<std::pair<uint32_t, uint32_t>> expected;
     pairsIn = pairsOut = 0;
     auto issue = [&](uint32_t peer, std::vector<uint32_t> ids, uint32_t dst, bool encode = false) {
-        const uint32_t offset = (64 + peer) * 1024;
+        const uint32_t offset = (world + peer) * 1024;
         uint32_t word = 0;
         if (encode && FlashCompactPair(&t)) word = 0xc00000U | ids[0] | (ids[1] << 11U);
         counts[peer * 8 + 1] = word;
@@ -164,21 +167,21 @@ void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs)
             routes[offset + i] = word ? -1 : id;
             expected.emplace_back(peer, id);
         }
-        IssuePeerTokenCopies<uint8_t, uint8_t, false>(config, p, windows, scratch, dst, peer, offset * 4,
+        IssuePeerTokenCopies<uint8_t, uint8_t, false>(config, p, windows.data(), scratch, dst, peer, offset * 4,
                                                      static_cast<int32_t>(ids.size()), progress);
     };
     issue(3, {5, 64 * 6 + 1}, 3, true);
     assert(pairsIn == (slots >= 2));
-    issue(47, {17, 7, 8, 130 * 6}, 5);  // Reversed, same-token and 129-token gap use singles.
+    issue(other, {17, 7, 8, 130 * 6}, 5);  // Reversed, same-token and 129-token gap use singles.
     assert(pairsIn == (slots >= 2));
     // Async finish flushes stores but leaves reuse credits for the following task.
     FlushDispatchRows<uint8_t, uint8_t, false>(config, p, scratch, progress, 0);
-    for (uint32_t i = 0; i < 249; ++i) issue(i % 2 ? 3 : 47, {i * 6 + 4}, 9 + i);
+    for (uint32_t i = 0; i < 249; ++i) issue(i % 2 ? 3 : other, {i * 6 + 4}, 9 + i);
     const auto before = pairsIn;
     issue(3, {0, 10}, 258);  // Expert-relative 255 -> 256 crosses an M-group.
     assert(pairsIn == before);
     for (uint32_t j = 0; j < 24; ++j) {
-        issue(j % 2 ? 47 : 3, {0, 7, 12, 23, 28, 36, 86, 129, 232}, 260 + 9 * j);
+        issue(j % 2 ? other : 3, {0, 7, 12, 23, 28, 36, 86, 129, 232}, 260 + 9 * j);
     }
     DrainDispatchCopyBuffers<uint8_t, uint8_t, false>(config, p, scratch, progress);
     assert(progress.storedRows == expected.size() && progress.issuedRows == expected.size() && !progress.pairHeads);
@@ -200,11 +203,13 @@ void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs)
 
 int main()
 {
-    for (int slots = 1; slots <= 6; ++slots) {
-        Check(false, true, true, slots, 256);
-        Check(false, false, true, slots, 1024);
-        Check(false, true, false, slots, 1024);
-        Check(true, true, true, slots, 1024);
-        Check(true, false, true, slots, 256);
+    for (uint32_t world : {8U, 16U, 32U, 64U}) {
+        for (int slots = 1; slots <= 6; ++slots) {
+            Check(false, true, true, slots, 256, world);
+            Check(false, false, true, slots, 1024, world);
+            Check(false, true, false, slots, 1024, world);
+            Check(true, true, true, slots, 1024, world);
+            Check(true, false, true, slots, 256, world);
+        }
     }
 }

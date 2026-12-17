@@ -1,4 +1,4 @@
-"""Check EP64 batch_launch reports. Only an explicit opt-in starts multi-host jobs."""
+"""Check Flash batch_launch or torchrun reports. Set DEEPEP_MEGAMOE_TEST_EP for other EP sizes."""
 
 import json
 import os
@@ -57,11 +57,12 @@ def scenario(request):
 
 
 @pytest.mark.parametrize("mode", ["accuracy", "perf"])
+@pytest.mark.skipif(EP % 8 != 0, reason="batch_launch uses full eight-rank hosts. Direct torchrun reports are supported.")
 def test_flash_launch_plan(tmp_path, scenario, mode):
     """Exercise the real launcher in plan-only mode for both routed precisions."""
     routed, shared = scenario
     hosts = tmp_path / "hosts.json"
-    hosts.write_text(json.dumps({"hosts": [f"192.0.2.{i}" for i in range(1, 9)]}), encoding="utf-8")
+    hosts.write_text(json.dumps({"hosts": [f"192.0.2.{i + 1}" for i in range(EP // 8)]}), encoding="utf-8")
     env = dict(
         os.environ,
         CONDA_BASE="/opt/conda",
@@ -74,10 +75,11 @@ def test_flash_launch_plan(tmp_path, scenario, mode):
         MASTER_PORT="29654",
         SHMEM_PORT="26733",
     )
-    cmd = launch_command(384, routed, shared, mode, hosts)
+    cmd = launch_command(EXPERTS[0], routed, shared, mode, hosts)
     result = subprocess.run([*cmd, "--plan"], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     plan = json.loads(result.stdout)
+    assert len(plan["hosts"]) * 8 == EP
     assert plan["config"]["model"]["num_shared_experts"] == shared
     assert plan["config"]["numerics"] == f"deepgemm-{routed}"
     assert tuple(plan["config"]["bs_values"]) == BATCHES
@@ -97,7 +99,7 @@ def archive(request, experts, scenario):
     directory = os.environ.get(key)
     if not directory:
         if os.environ.get(f"DEEPEP_RUN_NPU_{suite}_TEST") != "1":
-            pytest.skip(f"No EP64 results. Set {key} to a batch_launch output directory")
+            pytest.skip(f"No EP{EP} results. Set {key} to a batch_launch or benchmark output directory")
         command = launch_command(experts, routed, shared, mode, os.environ["HOSTS_FILE"])
         result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
         print(result.stdout)
@@ -108,7 +110,7 @@ def archive(request, experts, scenario):
     return Path(directory), mode
 
 
-def check_manifest(manifest, config, mode, rank, bs):
+def check_manifest(manifest, config, mode, rank, bs, *, multi_bs=False):
     routed = config["numerics"].removeprefix("deepgemm-")
     shared = config["model"]["num_shared_experts"]
     assert manifest["rank"] == rank and manifest["ep_size"] == EP
@@ -118,7 +120,7 @@ def check_manifest(manifest, config, mode, rank, bs):
     assert manifest["config"]["seed"] == config["seed"]
     assert manifest["config"]["numerics"] == config["numerics"]
     assert manifest["config"]["shared_weight_bits"] == 8
-    assert manifest["config"]["bs_values"] == [bs]
+    assert manifest["config"]["bs_values"] == (list(BATCHES) if multi_bs else [bs])
     assert manifest["numerical_contract"] == f"deepgemm_{routed}_pre_quant_v1"
     assert manifest["api"] == ("fp4_fp4_mega_moe" if routed == "a4w4" else "fp8_fp4_mega_moe")
     assert manifest["routed_mode"] == manifest["routed_gmm1"] == manifest["routed_gmm2"] == routed
@@ -156,11 +158,14 @@ def check_timers(samples, report):
 def test_flash_ep64(archive, experts, scenario, bs):
     routed, shared = scenario
     directory, mode = archive
-    root = directory / f"bs_{bs}"
+    # batch_launch uses one process group per BS. Direct torchrun can run the
+    # original six-BS JSON in one group, preserving the same SymmBuffer.
+    multi_bs = (directory / "rank_0" / "manifest.json").is_file()
+    root = directory if multi_bs else directory / f"bs_{bs}"
     config = load_config(config_path(experts, shared), numerics=f"deepgemm-{routed}")
     rank_dirs = [root / f"rank_{rank}" for rank in range(EP)]
     for rank, folder in enumerate(rank_dirs):
-        check_manifest(read(folder / "manifest.json"), config, mode, rank, bs)
+        check_manifest(read(folder / "manifest.json"), config, mode, rank, bs, multi_bs=multi_bs)
     case = rank_dirs[0] / f"bs_{bs}"
     if mode == "accuracy":
         check_accuracy(read(case / "accuracy.json"), bs, config["model"]["hidden"], routed)
@@ -174,7 +179,7 @@ def test_reject_hybrid_or_mislabelled_runs(scenario):
     config = load_config(config_path(448, shared), "32", numerics=f"deepgemm-{routed}")
     manifest = dict(
         rank=0,
-        ep_size=64,
+        ep_size=EP,
         mode="accuracy",
         measurement="full_moe",
         input="fp8",
@@ -191,6 +196,10 @@ def test_reject_hybrid_or_mislabelled_runs(scenario):
         paired_timer=False,
     )
     check_manifest(manifest, config, "accuracy", 0, 32)
+    with pytest.raises(AssertionError):
+        check_manifest(dict(manifest, ep_size=8 if EP != 8 else 64), config, "accuracy", 0, 32)
+    with pytest.raises(AssertionError):
+        check_manifest(manifest, config, "accuracy", 0, 32, multi_bs=True)
     other = "a8w4" if routed == "a4w4" else "a4w4"
     other_api = "fp4_fp4_mega_moe" if other == "a4w4" else "fp8_fp4_mega_moe"
     with pytest.raises(AssertionError):
@@ -258,7 +267,7 @@ def test_timer_pair_requires_slowest_rank_per_iteration():
     # maximum of per-rank medians can reproduce the reference percentiles.
     samples = [
         [
-            dict(timer=timer, duration_us=[(100 if rank == i else 20) + 10 * timer for i in range(30)])
+            dict(timer=timer, duration_us=[(100 if rank == i % EP else 20) + 10 * timer for i in range(30)])
             for timer in (False, True, True, False)
         ]
         for rank in range(EP)

@@ -91,7 +91,7 @@ CPU 参考与算子默认在 GMM2 后施加路由权重。选择 `--numerics dee
 
 #### Flash EP64
 
-固定等长的 Flash W4A8 推理可在优化版 MTE 计算计划中使用 SHMEM UDMA 回传专家结果。具体条件、同步方式及与 DeepGEMM 的差异见 [Flash EP64 迁移说明](docs/flash-ep64-migration.md)。以下为常规路径的共享专家和通信策略。
+固定等长的 Flash W4A8 或 W4A4 推理可在优化版 MTE 计算计划中使用 SHMEM UDMA 回传专家结果。具体条件、同步方式及与 DeepGEMM 的差异见 [Flash EP64 迁移说明](docs/flash-ep64-migration.md)。以下为常规路径的共享专家和通信策略。
 
 #### 共享专家策略
 
@@ -361,7 +361,7 @@ python experiments/megamoe/scripts/batch_launch.py \
   --bs-values 32,64,128,256,512,1024 --no-timer
 ```
 
-`deepgemm-a4w4` 仅供 CPU Golden 生成器使用。它从同一 BF16 源分别生成 MXFP4 路由输入和 MXFP8 共享输入。路由的 GMM1 输入与 GMM2 输入均按 DeepGEMM `2b14c07` 的 MegaMHC 和 SwiGLU 规则模拟，每 32 个元素用 FP32 峰值乘 `1/7.25` 后向上取 2 的幂，E2M1 就近舍入到偶数，偶数列放低半字节。以下示例只生成 rank 0 的 2 个 token，设备端尚未接通原生 A4W4。
+`deepgemm-a4w4` 可用于 CPU Golden 和两层原生 FP4 路由。它从同一 BF16 源分别生成 MXFP4 路由输入和 MXFP8 共享输入。路由的 GMM1 输入与 GMM2 输入均按 DeepGEMM `2b14c07` 的 MegaMHC 和 SwiGLU 规则模拟，每 32 个元素用 FP32 峰值乘 `1/7.25` 后向上取 2 的幂，E2M1 就近舍入到偶数，偶数列放低半字节。以下示例只生成 rank 0 的 2 个 token，设备调用与权重布局见 [迁移记录](docs/flash-ep64-migration.md)。
 
 ```bash
 python -m deep_ep_experimental.megamoe.golden \
@@ -373,7 +373,7 @@ python -m deep_ep_experimental.megamoe.golden \
 
 #### Flash EP64 路由与共享专家组合测试
 
-[组合测试](tests/w4a4/test_golden.py)固定 EP64、H=5120、I=2304、TopK=6。每种组合覆盖 384 和 448 个路由专家，分别测试 BS 32、64、128、256、512、1024。S0 表示不传共享专家权重，期望输出仅包含路由专家贡献。
+[组合测试](tests/w4a4/test_golden.py)默认 EP64，可用环境变量 DEEPEP_MEGAMOE_TEST_EP 选择实际规模。固定 H=5120、I=2304、TopK=6。每种组合覆盖 384 和 448 个路由专家，分别测试 BS 32、64、128、256、512、1024。S0 表示不传共享专家权重，期望输出仅包含路由专家贡献。
 
 | 路由 GMM1 和 GMM2 | 每卡共享专家 | pytest 选择条件 | 实机及归档变量中的套件名 |
 |---|---|---|---|
@@ -406,7 +406,7 @@ ASCEND_RT_VISIBLE_DEVICES="$NPU_ID" PYTHONPATH="$PWD/experiments/megamoe/python:
 
 单卡脚本使用 `npu_dynamic_mx_quant` 和 `npu_quant_matmul` 串联一个路由专家的两层原生 FP4 矩阵乘、硬限幅 SwiGLU 与量化前乘权。它逐元素检查两次量化的编码和 scale，允许正负零等价，并对 GMM1 及最终 BF16 输出执行 CPU Golden 混合误差检查。该脚本不调用融合 MegaMoE，不涉及共享专家、Dispatch、Combine 或 EP64 性能。
 
-每种组合有 12 个全量精度和 12 个配对计时用例。配置好八节点环境和 `HOSTS_FILE` 后，将对应套件的 `DEEPEP_RUN_NPU_<套件名>_TEST` 设为 `1`，例如 `DEEPEP_RUN_NPU_W4A8_S0_TEST=1`。运行 [test_ep64.py](tests/w4a4/test_ep64.py) 会调用 `batch_launch.py`，在集群构建、安装并执行 `--mode accuracy --no-timer` 和 `--mode perf --measure-timer`。当前多机入口只支持两种 A8W4 组合。两种 A4W4 组合均校验原生入口明确拒绝调用，待原生内核接通后再启用实机测试。
+每种组合有 12 个全量精度和 12 个配对计时用例。配置好八节点环境和 `HOSTS_FILE` 后，将对应套件的 `DEEPEP_RUN_NPU_<套件名>_TEST` 设为 `1`，例如 `DEEPEP_RUN_NPU_W4A8_S0_TEST=1`。运行 [test_ep64.py](tests/w4a4/test_ep64.py) 会调用 `batch_launch.py`，在集群构建、安装并执行 `--mode accuracy --no-timer` 和 `--mode perf --measure-timer`。四种组合均可通过设备入口运行。按实际 EP 设置 DEEPEP_MEGAMOE_TEST_EP。
 
 如已有运行归档，保持实机启动开关关闭。将 `DEEPEP_<套件名>_E<专家数>_ACCURACY` 和 `DEEPEP_<套件名>_E<专家数>_PERF` 指向相应的 `benchmark-runs/ep64_...` 目录。测试检查每卡报告的两层路由精度、共享专家模式、全部 token、单次和累计计数，并根据 64 卡逐轮耗时重算 Timer0/1 分位数。以下以 A4W4 加 A8W8 归档为例。
 
@@ -469,8 +469,8 @@ python -m pytest experiments/megamoe/tests -q
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
-| W4A4 推理 | 现有 CPU Golden 覆盖路由 MXFP4 和共享 MXFP8 | 原生设备路径待接通，已提供 EP64 归档校验 |
-| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
+| W4A4 推理 | 现有 CPU Golden 覆盖路由 MXFP4 和共享 MXFP8 | 原生设备路径已接入，见 [EP8 验收记录](docs/flash-ep8-validation.md) |
+| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 支持 W4A8 和 W4A4 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 

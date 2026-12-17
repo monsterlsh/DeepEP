@@ -1,4 +1,4 @@
-"""Host checks for the EP64 launch sequence, counters and stale-output detection."""
+"""Host checks for the Flash launch sequence, counters and stale-output detection."""
 
 from itertools import product
 from types import SimpleNamespace
@@ -15,7 +15,8 @@ def test_exact_epoch_wrap_and_matrix():
     assert all(a != b for a, b in zip(reuse.ROUNDS, reuse.ROUNDS[64:]))
     assert reuse.ROUNDS[0].routing != reuse.ROUNDS[64].routing
     assert reuse.DELAYED_ROUNDS == (64, 66)
-    assert {e: reuse.late_source(e) for e in reuse.EXPERTS} == {384: 48, 448: 56}
+    assert {e: reuse.late_source(e, 64) for e in reuse.EXPERTS} == {384: 48, 448: 56}
+    assert {e: reuse.late_source(e, 8) for e in reuse.EXPERTS} == {384: 7, 448: 7}
     args = reuse.parse_args(["--matrix"])
     assert set(args.scenarios) == set(product((384, 448), (0, 1), ("a4w4", "a8w4")))
     for experts, shared, mode in args.scenarios:
@@ -38,23 +39,24 @@ def test_missing_or_nonfinite_isolated_row_fails(value):
 
 
 @pytest.mark.parametrize("experts", [384, 448])
-def test_receive_counts_include_late_source_and_empty_experts(experts):
-    local = experts // reuse.EP
-    histograms = np.zeros((reuse.EP, len(reuse.CASES), experts), dtype=np.int64)
-    for src in range(reuse.EP):
-        offset = (src + 1) % reuse.EP * local
+@pytest.mark.parametrize("world", [8, 64])
+def test_receive_counts_include_late_source_and_empty_experts(experts, world):
+    local = experts // world
+    histograms = np.zeros((world, len(reuse.CASES), experts), dtype=np.int64)
+    for src in range(world):
+        offset = (src + 1) % world * local
         for i, case in enumerate(reuse.CASES):
             histograms[src, i, offset : offset + 6] = case.bs
-    late = reuse.late_source(experts)
-    target = late + 1
-    actual = reuse.receive_counts(histograms, target)
+    late = reuse.late_source(experts, world)
+    target = (late + 1) % world
+    actual = reuse.receive_counts(histograms, target, world)
     for case in reuse.CASES:
         np.testing.assert_array_equal(actual[case], [case.bs] * 6 + [0] * (local - 6))
     with pytest.raises(ValueError, match="Incomplete"):
-        reuse.receive_counts(histograms[:-1], target)
+        reuse.receive_counts(histograms[:-1], target, world)
     histograms[late, 0] = 0
     with pytest.raises(ValueError, match="Invalid source"):
-        reuse.receive_counts(histograms, target)
+        reuse.receive_counts(histograms, target, world)
 
 
 class Array(np.ndarray):
@@ -84,13 +86,14 @@ class Array(np.ndarray):
         ("a8w4", 0, 384, "counts"),
     ],
 )
-def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault):
+@pytest.mark.parametrize("world,transport", [(8, "mte"), (64, "hybrid")])
+def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault, world, transport):
     config = reuse.configuration(experts, shared, mode)
     config["model"].update(hidden=64, intermediate_hidden=64)
-    rank = reuse.late_source(experts)
+    rank = reuse.late_source(experts, world)
     events, windows = [], []
     group = SimpleNamespace(
-        rank=lambda: rank, all_gather=lambda values, stage: [values] * 64,
+        rank=lambda: rank, size=lambda: world, all_gather=lambda values, stage: [values] * world,
         barrier=lambda stage: events.append(stage),
     )
     torch = SimpleNamespace(
@@ -134,8 +137,8 @@ def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault):
         ids = buffer.topk_idx[:bs]
         x = buffer.x_fp4 if mode == "a4w4" else buffer.x
         out[:] = (1 + ids.sum(axis=1) + x[:bs].sum(axis=1))[:, None]
-        counts = np.bincount(ids.ravel(), minlength=experts).reshape(64, -1)
-        cumulative_local_expert_recv_stats += 64 * counts[rank]
+        counts = np.bincount(ids.ravel(), minlength=experts).reshape(world, -1)
+        cumulative_local_expert_recv_stats += world * counts[rank]
         index = len(buffer.launches)
         if index == 64 and fault == "stale":
             out[:] = buffer.launches[0]
@@ -151,10 +154,11 @@ def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault):
     monkeypatch.setattr(reuse.time, "sleep", lambda delay: events.append(("delay", delay)))
     if fault:
         with pytest.raises(AssertionError, match="round=64"):
-            reuse.run_scenario(torch, group, config, "hybrid", 20)
+            reuse.run_scenario(torch, group, config, transport, 20)
         return
-    report = reuse.run_scenario(torch, group, config, "hybrid", 20)
-    assert report["passed"] and report["peer_queues_reserved"]
+    report = reuse.run_scenario(torch, group, config, transport, 20)
+    assert report["passed"] and report["ep_size"] == world
+    assert report["peer_queues_reserved"] == (transport == "hybrid")
     assert len(windows) == 1 + len(reuse.CASES) and all(w.closed for w in windows)
     assert all(len(w.launches) == 1 and not w.peer_queues_reserved for w in windows[:-1])
     assert [len(out) for out in windows[-1].launches] == [case.bs for case in reuse.ROUNDS]

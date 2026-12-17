@@ -64,10 +64,11 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
         static_cast<uint64_t>(params.peermemInfo.quantTokenScalePtr - params.peermemInfo.rankSyncInWorldPtr);
     const auto* t = params.tilingData;
     const uint32_t payload = t->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ? 2560U : 5120U;
+    const uint32_t experts = t->epWorldSize * t->moeExpertPerRank;
     const bool pairEligible =
         (t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 || t->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4) &&
-        t->epWorldSize == 64U && t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U &&
-        (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->sharedExpertNum <= 1U &&
+        t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U &&
+        (experts == 384U || experts == 448U) && t->sharedExpertNum <= 1U &&
         t->variableTokenCounts == 0U && t->bs > 0U && t->bs <= 1024U &&
         t->dispatchBufferConfig.bufferCount >= 2 &&
         t->dispatchBufferConfig.bufferCount <= static_cast<int32_t>(Aiv1AsyncEvents::DispatchSlots) &&
@@ -113,7 +114,7 @@ template <uint32_t Rows, typename ActivationType>
 __aicore__ inline void FetchDispatchRows(const TokenDispatchConfig& context, const Params& params,
                                          TokenDispatchScratch<ActivationType>& scratch, uint32_t slot,
                                          int32_t first, int32_t second, int32_t peer, int32_t dst,
-                                         GlobalTensor<ActivationType>& remote, bool reuse)
+                                         GlobalTensor<uint8_t>& remote, bool reuse)
 {
     static_assert(Rows == 1U || Rows == 2U);
     if (reuse) {
@@ -121,7 +122,9 @@ __aicore__ inline void FetchDispatchRows(const TokenDispatchConfig& context, con
             WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(slot + i));
         }
     }
-    auto buffer = GetDispatchCopyBuffer(context, scratch, slot, Rows);
+    // This is a byte record, including scales and route weights. A typed
+    // DataCopyPad would instantiate an unsupported scalar FP4/FP8 pad value.
+    auto buffer = GetDispatchCopyBuffer(context, scratch, slot, Rows).template ReinterpretCast<uint8_t>();
     const int32_t topK = static_cast<int32_t>(params.tilingData->topK);
     const uint32_t bytes = context.quantTokenScaleAlignBytes;
     const uint64_t offset = static_cast<uint64_t>(first / topK) * bytes;
@@ -230,9 +233,8 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
 {
     const uint32_t bufferCount = static_cast<uint32_t>(context.bufferConfig.bufferCount);
 
-    GlobalTensor<ActivationType> remoteRankGlobalTensor;
-    remoteRankGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ ActivationType*>(winRankAddr[remoteRankIdx] + context.quantWinOffset));
+    GlobalTensor<uint8_t> remoteRankGlobalTensor;
+    remoteRankGlobalTensor.SetGlobalBuffer(winRankAddr[remoteRankIdx] + context.quantWinOffset);
     uint32_t encoded = 0U;
     if (copyNum <= 2 && FlashCompactPair(params.tilingData)) {
         const uint32_t slot = static_cast<uint32_t>(copyStartIdx / context.routeIndexAlignSize);
@@ -257,12 +259,13 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
         // One route segment is contiguous in both source ordinals and destination
         // rows. Never look through its end into another source, expert or slice.
         const uint32_t sourceSlot = static_cast<uint32_t>(copyStartIdx / context.routeIndexAlignSize);
-        const uint32_t expert = sourceSlot / 64U;
-        pair = expert < params.tilingData->moeExpertPerRank && sourceSlot % 64U == static_cast<uint32_t>(remoteRankIdx) &&
+        const uint32_t world = params.tilingData->epWorldSize;
+        const uint32_t expert = sourceSlot / world;
+        pair = expert < params.tilingData->moeExpertPerRank && sourceSlot % world == static_cast<uint32_t>(remoteRankIdx) &&
                copyStartIdx % context.routeIndexAlignSize + static_cast<uint64_t>(copyNum) * sizeof(int32_t) <=
                    context.routeIndexAlignSize;
         if (pair && expert != 0U) {
-            expertBase = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expert * 64U - 1U));
+            expertBase = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expert * world - 1U));
         }
     }
     for (int32_t i = 0; i < copyNum;) {
