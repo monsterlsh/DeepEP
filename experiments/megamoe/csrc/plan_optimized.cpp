@@ -12,6 +12,8 @@
 #include <acl/acl.h>
 #include "check.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
+#include "kernels/mega_moe/quantized/common/aiv1_async_events.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_aiv1_ub_layout.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_schedule_policy.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_workspace.hpp"
@@ -91,6 +93,10 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
+    if (is_a8w4) {
+        optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
+                                   optimized::Aiv1AsyncEvents::CombineSlots);
+    }
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
     quantized_buffers::SetUnpermuteConfigs<MegaMoeOptimized::MegaMoeUnpermuteBufferConfig>(t, platform.ub);

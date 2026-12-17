@@ -220,7 +220,7 @@ protected:
 
     using BlockEpilogue =
         BlockEpilogueActivationMxQuant<ActivationQuantOutType, bfloat16_t, EPILOGUE_TILE_M, L1_TILE_N, false>;
-    // 共享与路由激活串行复用同一64KiB区，不能沿用旧256行共享scratch覆盖常驻通信槽。
+    // 共享与路由激活串行复用同一激活区，不能覆盖常驻通信槽。
     using SharedBlockEpilogue = BlockEpilogue;
     static constexpr auto ACTIVATION_UB =
         Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, EPILOGUE_TILE_M, L1_TILE_N, false>();
@@ -587,7 +587,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
     }
 }
 
-// 共享与路由激活复用低64KiB；通信区不重叠。切回共享时重新绑定独立的GM输出视图。
+// 共享与路由激活复用 UB 低地址区。切回共享时重新绑定独立的 GM 输出视图。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitSharedActivation(ProblemShape& shape)
 {

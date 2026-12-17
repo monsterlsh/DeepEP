@@ -65,6 +65,29 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
             hidden != 0U && world != 0U && experts != 0U && routeItems != 0U && dispatchSlots >= 1U &&
                 dispatchSlots <= 6U && combineSlots >= 1U && combineSlots <= 6U && tokenScaleBytes >= hidden};
 }
+
+// Dispatch shares UB with the 128-row activation tile and the Combine ring.
+// Preserve the slot count whenever a single aligned route batch still fits.
+template <typename Tiling>
+constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, uint32_t combineSlots)
+{
+    constexpr uint32_t step = 256U;
+    const uint32_t limit = ubBytes < 256U * 1024U ? ubBytes : 256U * 1024U;
+    auto& config = t.dispatchBufferConfig;
+    for (int32_t slots = config.bufferCount; slots >= minSlots; --slots) {
+        const auto layout = MakeAiv1ResidentUbLayout(t.h, t.epWorldSize, t.moeExpertPerRank, step, slots,
+                                                     config.copyBufferBytes, combineSlots);
+        if (!layout.valid || layout.end > limit) continue;
+        const auto capacity = step + (limit - layout.end) / (step * sizeof(int32_t)) * step;
+        config.bufferCount = slots;
+        if (capacity < static_cast<uint32_t>(config.routeItemsPerBatch)) {
+            config.routeItemsPerBatch = static_cast<int32_t>(capacity);
+            config.routeBatchCount = static_cast<int32_t>((t.numMaxTokensPerRank + capacity - 1U) / capacity);
+        }
+        return;
+    }
+    // Leave unsupported layouts intact for the existing launch-time diagnostic.
+}
 #undef MEGAMOE_UB_PLAN_INLINE
 }  // namespace MegaMoeOptimizedImpl
 #endif

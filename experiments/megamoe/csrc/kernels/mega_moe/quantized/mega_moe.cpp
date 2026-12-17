@@ -73,7 +73,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         const auto resident = MegaMoeOptimizedImpl::MakeAiv1ResidentUbLayout(
             tiling.h, tiling.epWorldSize, tiling.moeExpertPerRank, config.routeItemsPerBatch, config.bufferCount,
             config.copyBufferBytes, slots);
-        // 共享/路由激活使用同一64KiB credit；通信区容量错误在发射NPU前报告。
+        // 共享和路由激活复用同一块 UB，发射前检查它与通信区的总容量。
         if (!resident.valid || config.bufferCount > MegaMoeOptimizedImpl::Aiv1AsyncEvents::DispatchSlots ||
             resident.end > ub_bytes || resident.end > 256U * 1024U) {
             throw std::invalid_argument("AIV1 resident UB unsupported: BS=" + std::to_string(tiling.bs) +

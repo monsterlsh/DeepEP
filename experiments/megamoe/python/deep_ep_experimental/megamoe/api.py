@@ -146,8 +146,10 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if (activation != "swiglu" and (activation != "swiglu_soft_clamp" or mma_type != "fp8xfp4")) or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
+            if mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if activation != "swiglu" and (activation != "swiglu_soft_clamp" or mma_type != "fp8xfp4"):
+                raise ValueError("Expected swiglu, or swiglu_soft_clamp with fp8xfp4")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
@@ -1145,8 +1147,11 @@ def _run(
         ):
             raise ValueError("activation_clamp must be None or finite positive FP32")
         activation_clamp = float(activation_clamp)
-    if soft_clamp and activation_clamp is None:
-        raise ValueError("swiglu_soft_clamp requires activation_clamp")
+    if soft_clamp:
+        if sym_buffer.mma_type != "fp8xfp4":
+            raise ValueError("swiglu_soft_clamp requires fp8xfp4")
+        if activation_clamp is None:
+            raise ValueError("swiglu_soft_clamp requires activation_clamp")
     # The private tiling scalar encodes soft bounds by sign, leaving the device ABI unchanged.
     encoded_clamp = -activation_clamp if soft_clamp else activation_clamp
     from .backend import select_call_backend

@@ -85,6 +85,8 @@ endif()
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
+# Both static MTE kernels also consume this shared JIT header.
+list(APPEND megamoe_headers "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/epilogue/activation/soft_bound.hpp")
 set(megamoe_objects)
 set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
 set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")

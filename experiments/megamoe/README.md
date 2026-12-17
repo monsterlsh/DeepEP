@@ -43,7 +43,7 @@ def fp8_fp4_mega_moe(
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
-`recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
+`recipe` 和 `fast_math` 保持默认值。W4A8 优化路径可给 `swiglu` 传入正数 `activation_clamp` 做硬截断。若需软限幅，在创建 buffer 和调用前向时指定 `activation="swiglu_soft_clamp"`，前向传入正数上限 L，Gate 和 Up 均使用 `L * tanh(x/L)`。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
@@ -88,6 +88,10 @@ buffer = SymmBuffer(
 量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
 
 量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+
+#### Flash EP64
+
+固定等长的 Flash W4A8 推理可在优化版 MTE 计算计划中使用 SHMEM UDMA 回传专家结果。具体条件、同步方式及与 DeepGEMM 的差异见 [Flash EP64 迁移说明](docs/flash-ep64-migration.md)。以下为常规路径的共享专家和通信策略。
 
 #### 共享专家策略
 
