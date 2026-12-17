@@ -18,56 +18,19 @@
  * 保留 Prefill 的规则配额快路径；本累计版索引由Scalar直读GM，token环跨peer/任务复用。
  */
 
-#include "../common/mega_moe_utils.hpp"
-#include "../common/mega_moe_peer_rows.hpp"
-#include "mega_moe_token_quant.hpp"
+#include "mega_moe_dispatch_dma.hpp"
 #include "../../stage/mega_moe_count_arrival.hpp"
-#include "../common/aiv1_async_events.hpp"
 #include "../common/strided_row_owner.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
 
-// Token Dispatch 的阶段私有配置。任务分工(BlockJobContext)与 count 槽位(BlockWorkspaceContext)
-// 与 GMM 阶段共用编排层的同一份实例，不在此重复持有。
-struct TokenDispatchConfig {
-    uint64_t maxOutputSize;
-    MegaMoeDispatchBufferConfig bufferConfig;
-    uint64_t routeIndexAlignSize;
-    uint64_t quantWinOffset;
-    uint32_t quantTokenAlignBytes;
-    uint32_t quantScaleAlignBytes;
-    uint32_t quantTokenScaleAlignBytes;
-    uint32_t ranksPerNode;
-};
-
-template <typename ActivationType>
-struct TokenDispatchScratch {
-    PeerRowLimitsCache peerRowLimitsCache{};  // 标量对象状态；与可复用的 UB Tensor 内容分离。
-    GlobalTensor<int32_t> expertRevNumsGlobalTensor;
-    GlobalTensor<int32_t> cumsumInfoGlobalTensor;
-    LocalTensor<int32_t> validTopkIndexTensor;
-    LocalTensor<int32_t> cumsumInfoTensor;
-    // Contiguous runtime-sized ring. A slot view is built from this UB base on demand.
-    uint32_t copyTmpBaseAddr;
-    LocalTensor<int32_t> metaInfoTensor;  // 保留现有UB装配ABI；Scalar metadata路径不再读写该视图。
-    LocalTensor<int32_t> expertTokenNumsOutTensor;
-    int64_t revTokenElemCnt;
-    int64_t revScaleElemCnt;
-};
-
 // 当前物理 AIV1 在单个专家内负责的左闭右开 row 区间。
 struct ExpertDispatchCoreRange {
     uint32_t expertGlobalRowBegin;
     uint32_t localExpertRowBegin;
     uint32_t localExpertRowEnd;
-};
-
-// 行槽/credit跨专家owner范围存活；真正完成后才能发布ready，三类任务的常驻UB互不覆盖。
-struct DispatchCopyProgress {
-    uint32_t issuedRows = 0U;
-    uint32_t storedRows = 0U;
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
@@ -90,207 +53,6 @@ struct DispatchRouteBatch {
     uint32_t count = 0U;
     uint32_t usedItems = 0U;
 };
-
-// 由 tiling/peermem/quant 配置装配 Token Dispatch 阶段配置（普通与 wave 编排模板共用）。
-__aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& params,
-                                                                const QuantProcessConfig& quantProcessConfig)
-{
-    uint64_t quantWinOffset =
-        static_cast<uint64_t>(params.peermemInfo.quantTokenScalePtr - params.peermemInfo.rankSyncInWorldPtr);
-    return {.maxOutputSize = params.tilingData->maxOutputSize,
-            .bufferConfig = params.tilingData->dispatchBufferConfig,
-            .routeIndexAlignSize = static_cast<uint64_t>(CalcDispatchRouteIndexAlignSize(params.tilingData)),
-            .quantWinOffset = quantWinOffset,
-            .quantTokenAlignBytes = quantProcessConfig.quantTokenAlignBytes,
-            .quantScaleAlignBytes = quantProcessConfig.quantScaleAlignBytes,
-            .quantTokenScaleAlignBytes = quantProcessConfig.quantTokenScaleAlignBytes,
-            .ranksPerNode = params.tilingData->dispatchRanksPerNode};
-}
-
-template <typename ActivationType>
-__aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenDispatchConfig& context,
-                                                                    const TokenDispatchScratch<ActivationType>& scratch,
-                                                                    int32_t bufferIdx)
-{
-    return LocalTensor<ActivationType>(
-        TPosition::VECCALC,
-        scratch.copyTmpBaseAddr + static_cast<uint32_t>(bufferIdx) * context.quantTokenScaleAlignBytes,
-        context.quantTokenScaleAlignBytes / sizeof(ActivationType));
-}
-
-// For Flash the entire incoming token and route fit in one tagged word.
-// This leaves six words at the end of the existing eight-word record.
-__aicore__ inline bool UsePackedDispatchRoute(const Params& params)
-{
-    const auto* t = params.tilingData;
-    return t->topkWeightsPrefetch != 0U && t->topK == 6U && t->epWorldSize == 64U &&
-        t->h == 5120U && t->hiddenDim == 4608U && t->sharedExpertNum == 1U &&
-        t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && t->variableTokenCounts == 0U &&
-        t->bs > 0U && t->bs <= 1024U && (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U);
-}
-
-template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
-__aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
-                                                     TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
-                                                     int32_t topkIndex, int32_t remoteRankIdx, int32_t copyIdx,
-                                                     GlobalTensor<ActivationType>& remoteRankGlobalTensor)
-{
-    TEventID eventId = static_cast<TEventID>(bufferIdx);
-    LocalTensor<ActivationType> copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
-    int32_t tokenIndex = topkIndex / static_cast<int32_t>(params.tilingData->topK);
-    uint64_t remoteCopyOffset =
-        static_cast<uint64_t>(tokenIndex) * static_cast<uint64_t>(context.quantTokenScaleAlignBytes);
-    if constexpr (IsBufferReuse) {
-        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
-    }
-    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
-    SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
-    // Signal this row before issuing the next read; a late flag serializes the whole read queue.
-    const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
-    if (params.tilingData->topkWeightsPrefetch != 0U && !UsePackedDispatchRoute(params)) {
-        SetFlag<HardEvent::MTE2_S>(eventId);
-    }
-    scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOKEN_ID, copyIdx);
-
-    // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
-    // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
-
-    scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
-    auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
-                 static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
-    if (UsePackedDispatchRoute(params)) {
-        // The per-token TopK index is already a flat destination row (token*6+slot).
-        // Rank uses 6 bits. Rows 0..6143 fit in the low 16 bits.
-        WriteGmByPassDCache(route + RANK_ID, static_cast<int32_t>(
-            0x80000000U | (static_cast<uint32_t>(remoteRankIdx) << 16U) | static_cast<uint32_t>(topkIndex)));
-    } else {
-        WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
-        WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
-        WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
-    }
-}
-
-// copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
-template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
-__aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
-                                                     TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
-                                                     int32_t copyIdx)
-{
-    GlobalTensor<ActivationType> tokenRevGlobalTensor;
-    GlobalTensor<QuantScaleType> scaleRevGlobalTensor;
-    tokenRevGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ ActivationType*>(params.workspaceInfo.dispatchRevDataPtr));
-    scaleRevGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ QuantScaleType*>(params.workspaceInfo.dispatchRevScalePtr));
-    TEventID eventId = static_cast<TEventID>(bufferIdx);
-    WaitFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
-    LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
-    if (params.tilingData->topkWeightsPrefetch != 0U) {
-        // Two words identify a packed route. A variable-length
-        // prefix puts the chosen float at word 7 without a scalar wait.
-        auto metadata = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
-                        static_cast<uint64_t>(copyIdx) * META_INFO_SIZE;
-        const int32_t slot = scratch.metaInfoTensor.GetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX);
-        auto bits = tokenScaleBuffer[context.quantTokenAlignBytes + context.quantScaleAlignBytes]
-                        .template ReinterpretCast<int32_t>();
-        if (UsePackedDispatchRoute(params)) {
-            GlobalTensor<int32_t> dst;
-            dst.SetGlobalBuffer(metadata + WEIGHT_INDEX - slot);
-            DataCopyPad(dst, bits, {1U, static_cast<uint32_t>((slot + 1) * sizeof(int32_t)), 0U, 0U, 0U});
-        } else {
-            WaitFlag<HardEvent::MTE2_S>(eventId);
-            WriteGmByPassDCache(metadata + WEIGHT_INDEX, bits.GetValue(slot));
-        }
-    }
-    LocalTensor<QuantScaleType> scaleBuffer =
-        tokenScaleBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
-
-    DataCopyPad(tokenRevGlobalTensor[copyIdx * scratch.revTokenElemCnt], tokenScaleBuffer,
-                {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
-    DataCopyPad(scaleRevGlobalTensor[copyIdx * scratch.revScaleElemCnt], scaleBuffer,
-                {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
-}
-
-// Drain in issue order. Destination rows can be strided, so keep the row in the slot, not in a running prefix.
-template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
-__aicore__ inline void FlushDispatchRows(const TokenDispatchConfig& context, const Params& params,
-                                          TokenDispatchScratch<ActivationType>& scratch,
-                                          DispatchCopyProgress& progress, uint32_t keep)
-{
-    while (progress.issuedRows - progress.storedRows > keep) {
-        const uint32_t slot = progress.storedRows % context.bufferConfig.bufferCount;
-        const int32_t row = scratch.metaInfoTensor.GetValue(slot * INT32_PER_256B + TOKEN_ID);
-        StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-            context, params, scratch, slot, row);
-        ++progress.storedRows;
-    }
-}
-
-// 环形槽持续跨 peer 使用：用满可用的远端读槽，再写回最早的一行，避免每个小 peer 段都排空 MTE。
-template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
-__aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, const Params& params,
-                                            GM_ADDR* winRankAddr, TokenDispatchScratch<ActivationType>& scratch,
-                                            int32_t rowDstOffset, int32_t remoteRankIdx, uint64_t copyStartIdx,
-                                            int32_t copyNum, DispatchCopyProgress& progress)
-{
-    const MegaMoeDispatchBufferConfig& bufferConfig = context.bufferConfig;
-    int32_t bufferCount = bufferConfig.bufferCount;
-
-    GlobalTensor<ActivationType> remoteRankGlobalTensor;
-    remoteRankGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ ActivationType*>(winRankAddr[remoteRankIdx] + context.quantWinOffset));
-    uint32_t encoded = 0U;
-    if (copyNum <= 2 && FlashCompactPair(params.tilingData)) {
-        const uint32_t slot = static_cast<uint32_t>(copyStartIdx / context.routeIndexAlignSize);
-        const uint32_t offset = remoteRankIdx * 8U + (slot >> 6U);
-        // The snapshot is resident only when route storage alone covers
-        // all 512 words. Otherwise its tail aliases the payload ring.
-        const auto gm = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
-        const uint32_t word = context.bufferConfig.routeItemsPerBatch >= 512 ?
-            static_cast<uint32_t>(scratch.validTopkIndexTensor.GetValue(offset)) :
-            static_cast<uint32_t>(ReadGmByPassDCache(gm + offset));
-        if ((word & 0x800000U) != 0U) {
-            const uint32_t ordinal = (copyStartIdx - slot * context.routeIndexAlignSize) / sizeof(int32_t);
-            encoded = 0x80000000U | ((word & 0x3fffffU) >> (11U * ordinal));
-        }
-    }
-    for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
-        const uint32_t keep = params.tilingData->topkWeightsPrefetch != 0U ? bufferCount - 1U :
-                              (bufferCount > 1 ? 1U : 0U);
-        FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-            context, params, scratch, progress, keep);
-        int32_t issueBufferIdx = progress.issuedRows % bufferCount;
-        // count/route到达协议已经保证该GM索引可见；短任务无需再做DMA→UB→MTE2_S。
-        const auto route = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.maskRecvPtr + copyStartIdx);
-        int32_t topkIndex = encoded ? static_cast<int32_t>((encoded >> (11U * issueIdx)) & 0x7ffU) :
-            ReadGmByPassDCache(route + issueIdx);
-        if (progress.issuedRows < static_cast<uint32_t>(bufferCount)) {
-            FetchDispatchTokenAndMetaInfo<false, TopkWeightsPrefetch>(context, params, scratch, issueBufferIdx,
-                                                                      topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
-                                                                      remoteRankGlobalTensor);
-        } else {
-            FetchDispatchTokenAndMetaInfo<true, TopkWeightsPrefetch>(context, params, scratch, issueBufferIdx,
-                                                                     topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
-                                                                     remoteRankGlobalTensor);
-        }
-        ++progress.issuedRows;
-    }
-}
-
-template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
-__aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& context, const Params& params,
-                                                TokenDispatchScratch<ActivationType>& scratch,
-                                                DispatchCopyProgress& progress)
-{
-    uint32_t bufferCount = context.bufferConfig.bufferCount;
-    FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, progress, 0U);
-    uint32_t used = progress.issuedRows < bufferCount ? progress.issuedRows : bufferCount;
-    for (uint32_t bufferIdx = 0U; bufferIdx < used; ++bufferIdx) {
-        TEventID eventId = static_cast<TEventID>(bufferIdx);
-        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
-    }
-}
 
 // 按本核已经落地的目标行发布 GMM1 M-group ready，多个 owner 的行贡献可原子累加。
 __aicore__ inline void PublishGmm1TileReady(const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
