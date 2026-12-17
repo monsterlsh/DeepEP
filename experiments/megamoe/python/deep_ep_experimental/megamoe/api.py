@@ -438,6 +438,16 @@ class SymmBuffer:
         if bf16:
             self._runtime.barrier()
 
+    def mhc_outputs(self, num_tokens, *, use_a4=None):
+        """Borrow direct MegaMHC output views for the next routed and shared call."""
+        from .mhc import mhc_outputs
+        return mhc_outputs(self, num_tokens, use_a4=use_a4)
+
+    def quantize_mhc_input(self, y_bf16):
+        """Quantize a common normalized BF16 source into independent buffered MX inputs."""
+        from .mhc import quantize_mhc_input
+        return quantize_mhc_input(self, y_bf16)
+
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
         import torch
