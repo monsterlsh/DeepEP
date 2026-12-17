@@ -124,6 +124,7 @@ class SymmBuffer:
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
         combine_transport: str = "auto",
+        early_reduce: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -148,6 +149,12 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
+            if type(early_reduce) is not bool or (early_reduce and not (
+                    size in (8, 16, 32, 64) and num_experts in (384, 448) and num_topk == 6
+                    and num_max_tokens_per_rank <= 1024 and hidden == 5120 and intermediate_hidden == 2304
+                    and mma_type in ("fp8xfp4", "fp4xfp4") and num_shared_experts <= 1
+                    and route_weight_before_quant and not variable_token_counts and activation == "swiglu")):
+                raise ValueError("early_reduce requires the fixed-length DeepGEMM Flash preset")
             if combine_transport not in ("auto", "mte", "hybrid"):
                 raise ValueError("combine_transport must be auto, mte or hybrid")
             if mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
@@ -201,7 +208,7 @@ class SymmBuffer:
                     mma_type,
                     num_shared_experts,
                 )
-                if combine_transport != "auto":
+                if combine_transport != "auto" or early_reduce:
                     if not mte_capable:
                         raise ValueError("Explicit Combine transport requires an MTE compute plan")
                     session_backend = "mte"
@@ -278,6 +285,7 @@ class SymmBuffer:
             route_weight_before_quant,
             variable_token_counts,
             combine_transport,
+            early_reduce,
             peer_put,
             session_backend,
             urma_clos,
@@ -310,7 +318,8 @@ class SymmBuffer:
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
-                                        **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}))
+                                        **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
+                                        **({"early_reduce": True} if early_reduce else {}))
                     )
                 except RuntimeError:
                     if not urma_capable:
@@ -401,10 +410,20 @@ class SymmBuffer:
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
+        self.early_reduce = early_reduce
         self.peer_queues_reserved = peer_put
         if peer_put:
             runtime_kwargs["backend"] = "urma"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
+        if early_reduce:
+            error = None
+            try:
+                address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
+                ext._init_combine_banks(address, capacity, size, num_experts // size,
+                                        num_max_tokens_per_rank, mma_type == "fp4xfp4")
+            except Exception as failure:
+                error = str(failure)
+            collective_check(group, "initialize BF16 combine banks", error)
         if bf16:
             self._runtime.barrier()
 
@@ -539,6 +558,8 @@ class SymmBuffer:
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
             extra_kwargs = {}
+            if self.early_reduce:
+                extra_kwargs["early_reduce"] = True
             if self.peer_queues_reserved and bs <= 1024:
                 extra_kwargs["peer_put"] = True
             if self.mma_type == "fp4xfp4":
@@ -1519,6 +1540,8 @@ def _run(
                     tiled = False
                 use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
+                if b.early_reduce and (not use_optimized or force_s0_mte):
+                    raise ValueError("Early reduction requires optimized routed weights and FP8 shared experts")
                 if native_a4:
                     if not use_optimized or b.routed_mode != "a4w4":
                         raise RuntimeError("Native A4W4 kernel unavailable in the active wheel")

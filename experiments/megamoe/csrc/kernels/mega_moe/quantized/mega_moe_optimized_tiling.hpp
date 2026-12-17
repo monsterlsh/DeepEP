@@ -199,6 +199,7 @@ struct MegaMoeOptimizedTilingData {
     uint8_t actMode;             // MegaMoeOptimizedImpl::MegaMoeActMode 的底层协议值
     uint8_t actSubMode;          // MegaMoeOptimizedImpl::MegaMoeActSubMode 的底层协议值
     uint8_t peerPutMode{0};  // Dedicated SHMEM queues reserved by all ranks for this MTE plan.
+    uint8_t earlyReduce{0};  // Two BF16 banks and speculative per-token unpermute.
     float activationAlpha;       // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
     float activationBeta;        // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
     uint32_t mGroupsPerWave;     // 每个 routed expert Wave 消费的 256-row M 分组数

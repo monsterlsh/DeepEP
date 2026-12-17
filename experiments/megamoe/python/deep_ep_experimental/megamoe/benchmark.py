@@ -302,6 +302,7 @@ def run(args, config, group):
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         mma_type="fp4xfp4" if a4 else "fp8xfp4",
         route_weight_before_quant=numerics["route_weight_before_quant"],
+        early_reduce=config.get("early_reduce", False),
         combine_transport=config.get("combine_transport", "auto"),
         **model,
     )
@@ -369,7 +370,7 @@ def run(args, config, group):
         if bs == config["bs_values"][0]:
             manifest.update(routed_mode=routed, routed_gmm1=routed, routed_gmm2=routed,
                             combine_transport=config.get("combine_transport", "auto"),
-                            peer_queues_reserved=buffer.peer_queues_reserved)
+                            peer_queues_reserved=buffer.peer_queues_reserved, early_reduce=buffer.early_reduce)
             (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         (case / "resources.json").write_text(
             json.dumps(

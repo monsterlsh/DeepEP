@@ -46,6 +46,7 @@ def parse_args(argv=None):
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--early-reduce", type=int, choices=(0, 1))
     parser.add_argument("--combine-transport", choices=("auto", "mte", "hybrid"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
@@ -92,6 +93,8 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.early_reduce is not None:
+        config["early_reduce"] = bool(args.early_reduce)
     if args.combine_transport is not None:
         config["combine_transport"] = args.combine_transport
     if args.numerics is not None:

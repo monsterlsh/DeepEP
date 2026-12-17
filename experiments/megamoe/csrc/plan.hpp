@@ -39,7 +39,7 @@ public:
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
-         int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false);
+         int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false, bool early_reduce = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -116,9 +116,10 @@ private:
     bool compute_replay_ = false;
 };
 
+void init_combine_banks(uint64_t address, int64_t bytes, int64_t world, int64_t experts, int64_t tokens, bool is_a4w4);
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized = false, const std::string& backend = "mte",
-                    bool route_weight_before_quant = false, bool is_a4w4 = false);
+                    bool route_weight_before_quant = false, bool is_a4w4 = false, bool early_reduce = false);
 
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,

@@ -15,6 +15,7 @@
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "mega_moe_unpermute_fused.hpp"
+#include "mega_moe_sentinel.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -353,16 +354,102 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 }
 #endif
 
+// The two banks share a base derived from max_tokens. Every AIV reads its
+// own counter before input publication; both handshake modes advance twice.
+__aicore__ inline void SelectCombineBank(PeermemInfo& mem, const MegaMoeOptimizedTilingData* t, uint32_t core)
+{
+    if constexpr (g_coreType == AIV) {
+        if (!t->earlyReduce) return;
+        auto* epoch = reinterpret_cast<__gm__ int32_t*>(mem.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
+                                                       static_cast<uint64_t>(core) * RANK_SYNC_COUNTER_SLOT_BYTES);
+        const uint32_t bank = (static_cast<uint32_t>(ReadGmByPassDCache(epoch)) >> 1U) & 1U;
+        mem.combineSendPtr += static_cast<uint64_t>(bank) * t->numMaxTokensPerRank * t->topK * t->h * 2U;
+    }
+}
+
+// No remote wait is allowed here. The first incomplete token and the suffix
+// are handled by the existing post-handshake consumer, including real NaNs.
+__aicore__ inline uint32_t ReduceReadyPrefix(const TokenUnpermuteConfig& context,
+                                             const MoeStageCommonConfig& common, const Params& params)
+{
+#if defined(__DAV_C310__)
+    if (params.tilingData->earlyReduce == 0U) return 0U;
+    const auto range = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+    if (!range.count) return 0U;
+    constexpr uint32_t H = 5120U, K = 6U, rows = H * K;
+    constexpr uint32_t offset = (K + 1U) * H * sizeof(bfloat16_t);
+    LocalTensor<bfloat16_t> tile(TPosition::VECCALC, 0U, rows + H);
+    LocalTensor<uint32_t> pending(TPosition::VECCALC, offset, 64U);
+    LocalTensor<float> weights(TPosition::VECCALC, offset + 256U, 64U);
+    GlobalTensor<bfloat16_t> input, shared, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    if (common.sharedExpertNum)
+        shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    Duplicate(weights, 1.0F, 64U);  // Flash applies the six weights before activation quantization.
+    for (uint32_t i = 0; i < range.count; ++i) {
+        const uint32_t token = range.start + i;
+        if (common.sharedExpertNum) {
+            auto* counter = GetCombineSyncCounterAddress(
+                reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr), token / 256U);
+            const auto policy = SelectSharedExpertPolicy(
+                params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, 1U, common.tokenNum);
+            if (ReadGmByPassDCache(counter) != static_cast<int32_t>(Ops::Base::CeilDiv(H, policy.gmm2TileN))) return i;
+        }
+        DataCopy(tile, input[token * rows], rows);
+        if (common.sharedExpertNum) DataCopy(tile[rows], shared[token * H], H);
+        SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID0>();
+        auto* data = reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr());
+        CheckCombineTile(data, rows, reinterpret_cast<__ubuf__ uint32_t*>(pending.GetPhyAddr()));
+        SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID0>();
+        if (pending.GetValue(0) != 0U) return i;
+        auto* w = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr());
+        if (common.sharedExpertNum) WeightedUnpermuteVf<true>(data, w, K, H);
+        else WeightedUnpermuteVf<false>(data, w, K, H);
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+        DataCopy(output[token * H], tile, H);
+        SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID0>();
+    }
+    return range.count;
+#else
+    return 0U;
+#endif
+}
+
+// A launch owns its bank until its readers have drained. The intervening
+// launch's output handshake prevents any remote writer from lapping it.
+__aicore__ inline void RecycleCombineRows(const TokenUnpermuteConfig& context,
+                                          const MoeStageCommonConfig& common, const Params& params)
+{
+#if defined(__DAV_C310__)
+    if (!params.tilingData->earlyReduce) return;
+    const auto range = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+    if (!range.count) return;
+    PipeBarrier<PIPE_ALL>();
+    constexpr uint32_t words = 5120U * 6U / 2U;
+    LocalTensor<uint32_t> fill(TPosition::VECCALC, 0U, words);
+    FillCombineSentinel(reinterpret_cast<__ubuf__ uint32_t*>(fill.GetPhyAddr()), words);
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+    GlobalTensor<uint32_t> dst;
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(params.peermemInfo.combineSendPtr));
+    for (uint32_t i = 0; i < range.count; ++i) DataCopy(dst[(range.start + i) * words], fill, words);
+    PipeBarrier<PIPE_ALL>();
+#endif
+}
+
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                        const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, uint32_t completed = 0U)
 {
     if constexpr (g_coreType == AIC) {
         return;
     }
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+    tokenRange.start += completed;
+    tokenRange.count -= completed;
     if (tokenRange.count == 0U) {
         return;
     }

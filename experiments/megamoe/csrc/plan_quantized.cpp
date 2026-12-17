@@ -224,12 +224,17 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
-           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, bool peer_put)
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, bool peer_put, bool early_reduce)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
     is_a4w4_ = is_a4w4;
+    TORCH_CHECK(!early_reduce || (backend == "mte" && route_weight_before_quant && !variable_token_counts &&
+                    local_rank < 0 && is_a8w4 && topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
+                    (world == 8 || world == 16 || world == 32 || world == 64) && shared_experts <= 1 &&
+                    max_tokens <= 1024 && (experts * world == 384 || experts * world == 448)),
+                "Early reduction requires a fixed-length Flash plan");
     TORCH_CHECK(!is_a4w4 || (is_a8w4 && backend == "mte" && route_weight_before_quant &&
                             !variable_token_counts && local_rank < 0 && world == 64 && topk == 6 &&
                             example.size(1) == 5120 && intermediate == 2304 && max_tokens <= 1024 &&
@@ -252,7 +257,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan shared experts require W4A8, with count in [0,8]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1), is_a4w4);
+    const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1), is_a4w4, early_reduce);
     const auto required = is_a4w4 ? optimized_required : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
     TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
     TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
@@ -282,7 +287,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
-            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put);
+            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put, early_reduce);
         workspace_bytes = is_a4w4 ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }
@@ -328,15 +333,15 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool require_optimized, const std::string& backend, bool route_weight_before_quant, bool is_a4w4)
+                    bool require_optimized, const std::string& backend, bool route_weight_before_quant, bool is_a4w4, bool early_reduce)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     if (backend == "urma") {
         return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
     }
-    if (is_a4w4) {
-        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, true);
-        TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "A4W4 SHMEM exceeds session capacity");
+    if (is_a4w4 || early_reduce) {
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, early_reduce);
+        TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "Flash SHMEM exceeds session capacity");
         return bytes;
     }
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);

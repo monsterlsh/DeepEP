@@ -62,7 +62,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4,
-                                bool peer_put)
+                                bool peer_put, bool early_reduce)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -83,6 +83,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                           is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
+    t.earlyReduce = early_reduce ? 1U : 0U;
     t.peerPutMode = peer_put ? 1U : 0U;
     t.topkWeightsPrefetch = route_weight_before_quant ? 1 : 0;
     t.actMode = static_cast<uint8_t>(optimized::MegaMoeActMode::SWIGLU);
@@ -106,15 +107,31 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
 }
 
 int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                            bool is_a4w4)
+                            bool is_a4w4, bool early_reduce)
 {
     const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, is_a4w4 ? 2U : 1U};
-    return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
+    const int64_t extra = early_reduce ? tokens * topk * hidden * 2 : 0;
+    return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params) + extra,
+                            2LL << 20);
+}
+
+// Initialize only once per collective SymmBuffer, never on a BS-specific plan change.
+void init_combine_banks(uint64_t address, int64_t bytes, int64_t world, int64_t experts, int64_t tokens, bool is_a4w4)
+{
+    TORCH_CHECK(address && (world == 8 || world == 16 || world == 32 || world == 64) &&
+                    (experts * world == 384 || experts * world == 448) && tokens >= 1 && tokens <= 1024,
+                "Invalid Flash window geometry");
+    const optimized::PeermemSizeParams params{tokens, 6, 5120, experts, world, 2, is_a4w4 ? 2U : 1U};
+    const int64_t bank = tokens * 6 * 5120 * 2;
+    const int64_t offset = optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params) - bank;
+    TORCH_CHECK(offset > 0 && bytes >= offset + bank * 2, "Insufficient space for BF16 combine banks");
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address + offset), bank * 2, 0xff, bank * 2));
 }
 
 void Plan::enable_compute_replay()
 {
     TORCH_CHECK(!urma_plan_, "Compute replay is not supported on URMA plans");
+    TORCH_CHECK(!optimized_tiling_ || !optimized_tiling_->earlyReduce, "Early reduction requires live dispatch");
     TORCH_CHECK(optimized_available() && tiling_.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4 &&
                     tiling_.sharedExpertNum == 0,
                 "Compute replay requires the optimized W4A8 kernel with no shared experts");
