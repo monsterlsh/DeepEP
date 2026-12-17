@@ -25,8 +25,29 @@ constexpr inline uint32_t ArrivalEpoch(uint32_t counter, bool advanced)
     return ((counter + (advanced ? 0U : 1U)) & 0x7FU) | 0x80U;
 }
 
+// Rail is only enabled for uniform decode. The receiver already knows the
+// length, so every packet can carry the full launch counter. The input
+// generation is odd and never aliases the zero-initialized window.
+#if defined(__CCE_AICORE__)
+__host__ __aicore__
+#endif
+constexpr inline uint32_t RailMarker(uint32_t counter)
+{
+    return counter + 1U;
+}
+
 // Decode leaves holes in each padded source row. Direct prefill leaves an
 // equally sized tail. A stale word there can match after 64 launches.
+#if defined(__CCE_AICORE__)
+__host__ __aicore__
+#endif
+constexpr inline bool NeedsCountPaddingClear(uint32_t world, uint32_t shared, uint32_t experts, uint32_t stride)
+{
+    // EP64 can return to padded decode after either Flash dense or regular
+    // prefill. Both reuse the same window, regardless of the input barrier.
+    return experts != stride && (world == 64U || (DirectPrefillWorld(world) && shared != 0U));
+}
+
 #if defined(__CCE_AICORE__)
 __host__ __aicore__
 #endif
@@ -42,7 +63,7 @@ __aicore__ inline void InvalidateInactiveCounts(const Job& job, const Params& pa
 {
     const auto* t = params.tilingData;
     const uint32_t n = t->moeExpertPerRank;
-    if (!DirectPrefillWorld(t->epWorldSize) || n == stride || t->sharedExpertNum == 0U) return;
+    if (!NeedsCountPaddingClear(t->epWorldSize, t->sharedExpertNum, n, stride)) return;
     const bool rail = params.peermemInfo.railTopkIdsRecvPtr != nullptr;
     auto* counts = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
     for (uint32_t src = job.jobIndex; src < t->epWorldSize; src += job.totalJobs) {

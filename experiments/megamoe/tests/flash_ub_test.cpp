@@ -36,6 +36,9 @@ static_assert(fits({8192, 4, 4, 8192, {8192, 1, 6, 8480}}, 512 * 1024, false));
 // H=5120. The scale and weight areas stay full-sized for packed FP4.
 constexpr auto fp8 = MakeMxDispatchRecord(5120, 1);
 constexpr auto fp4 = MakeMxDispatchRecord(5120, 2);
+static_assert(fp4.payloadBytes == 2560 && fp8.payloadBytes == 5120);
+static_assert(MakeMxDispatchRecord(5184, 2).payloadBytes == 2592);
+static_assert(fp4.quantScaleNumAlignPerToken == 160 && fp8.quantScaleNumAlignPerToken == 160);
 static_assert(fp8.quantTokenAlignBytes == 5120 && fp4.quantTokenAlignBytes == 2560);
 static_assert(fp8.quantScaleAlignBytes == 160 && fp4.quantScaleAlignBytes == 160);
 static_assert(fp8.quantTokenScaleAlignBytes == 5312 && fp4.quantTokenScaleAlignBytes == 2752);

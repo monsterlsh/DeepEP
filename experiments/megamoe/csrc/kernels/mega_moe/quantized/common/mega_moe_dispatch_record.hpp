@@ -12,6 +12,7 @@ struct QuantProcessConfig {
     uint32_t quantScaleAlignBytes;
     uint32_t quantTokenScaleAlignBytes;
     uint32_t quantScaleNumAlignPerToken;
+    uint32_t payloadBytes;  // Unpadded source/destination stride, including both nibbles for FP4.
 };
 
 // Only the activation payload is packed. Both MXFP8 and MXFP4 have one
@@ -25,7 +26,7 @@ constexpr inline QuantProcessConfig MakeMxDispatchRecord(uint32_t hidden, uint32
     const uint32_t tokenBytes = (hidden / elemsPerByte + 255U) / 256U * 256U;
     const uint32_t scaleCount = (hidden + 31U) / 32U;
     const uint32_t scaleBytes = (scaleCount + 31U) / 32U * 32U;
-    return {tokenBytes, scaleBytes, tokenBytes + scaleBytes + 32U, scaleCount};
+    return {tokenBytes, scaleBytes, tokenBytes + scaleBytes + 32U, scaleCount, hidden / elemsPerByte};
 }
 
 }  // namespace MegaMoeOptimizedImpl

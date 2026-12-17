@@ -24,12 +24,9 @@ namespace {
 
 namespace optimized = MegaMoeOptimizedImpl;
 
-// Both currently launchable optimized plans use FP8 routed activations.
-constexpr uint32_t kRoutedElemsPerByte = 1U;
-
 uint32_t DispatchCopyBytes(const MegaMoeOptimizedTilingData& t)
 {
-    return optimized::MakeMxDispatchRecord(t.h, kRoutedElemsPerByte).quantTokenScaleAlignBytes;
+    return optimized::MakeMxDispatchRecord(t.h, t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A4W4 ? 2U : 1U).quantTokenScaleAlignBytes;
 }
 
 void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, uint32_t ub)
@@ -64,7 +61,7 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
 OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, uint32_t topk, uint32_t local_experts,
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
-                                bool route_weight_before_quant, bool variable_token_counts)
+                                bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -81,7 +78,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.blockAivNum = platform.aiv;
     t.combineQuantMode = optimized::COMBINE_NO_QUANT;
     t.clampLimit = std::numeric_limits<float>::max();
-    t.groupedMatmulMode = is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
+    t.groupedMatmulMode = is_a4w4 ? optimized::GROUPED_MATMUL_MODE_A4W4 :
+                          is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
     t.topkWeightsPrefetch = route_weight_before_quant ? 1 : 0;
@@ -89,15 +87,15 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.actSubMode = static_cast<uint8_t>(optimized::MegaMoeActSubMode::DEFAULT);
     t.activationAlpha = 1.0F;
     t.activationBeta = 1.0F;
-    t.mGroupsPerWave = optimized::CalcWaveMGroupsPerWave(is_a8w4, bs, hidden_dim, h, platform.aic);
+    t.mGroupsPerWave = optimized::CalcWaveMGroupsPerWave(is_a8w4 && !is_a4w4, bs, hidden_dim, h, platform.aic);
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
-    if (is_a8w4) {
+    if (is_a8w4 && !is_a4w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
-                                   optimized::Aiv1AsyncEvents::CombineSlots, kRoutedElemsPerByte);
+                                   optimized::Aiv1AsyncEvents::CombineSlots, 1U);
     }
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
@@ -105,9 +103,10 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     return {std::move(tiling), layout.workspaceSize};
 }
 
-int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                            bool is_a4w4)
 {
-    const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, kRoutedElemsPerByte};
+    const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, is_a4w4 ? 2U : 1U};
     return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
 }
 

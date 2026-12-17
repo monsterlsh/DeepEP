@@ -109,9 +109,13 @@ void CheckEpochWrap()
     // Leave one source late after 63 intervening launches in the other layout.
     const auto first = ArrivalEpoch(1, true);
     assert(first == ArrivalEpoch(129, true));
-    for (uint32_t world : {8U, 16U, 32U}) {
+    assert(RailMarker(0) != 0 && RailMarker(0) != RailMarker(128));
+    assert(RailMarker(126) != RailMarker(254));
+    for (uint32_t world : {8U, 16U, 32U, 64U}) {
         for (uint32_t n : {1U, 6U, 7U, 8U, 12U, 48U}) {
             const uint32_t stride = opt::CalcMteExpertCountRankStride(n);
+            assert(NeedsCountPaddingClear(world, 1U, n, stride) == (n != stride));
+            assert(NeedsCountPaddingClear(world, 0U, n, stride) == (world == 64U && n != stride));
             for (bool rail : {false, true}) {
                 std::vector<uint32_t> slots(world * stride, first);
                 for (uint32_t src = 0; src < world; ++src) {
@@ -127,6 +131,46 @@ void CheckEpochWrap()
                     }
                 }
                 assert(std::find(slots.begin(), slots.end(), first) == slots.end());
+            }
+        }
+    }
+}
+
+void CheckEp64LateSource(uint32_t n)
+{
+    using namespace MegaMoeCountEpoch;
+    auto t = Shape<MegaMoeOptimizedTilingData>(n, 1);
+    auto old = Shape<MegaMoeTilingData>(n, 1);
+    const uint32_t world = t.epWorldSize;
+    const uint32_t stride = opt::CalcMteExpertCountRankStride(n);
+    assert(stride == 8 && stride == legacy::CalcMteExpertCountRankStride(n));
+    const uint32_t late = world * n / stride;  // source 48 (E384) or 56 (E448)
+    for (bool optimized : {false, true}) {
+        std::vector<uint32_t> slots(world * stride, 0);
+        for (uint32_t round = 0; round <= 64; ++round) {
+            // Reuse the same count window for BS1, 63 x BS257, BS1.
+            t.bs = old.bs = round == 0 || round == 64 ? 1 : 257;
+            const bool rail = optimized ? opt::UseDecodeRailRouting(&t) : legacy::UseDecodeRailRouting(&old);
+            const bool dense = optimized && opt::FlashDenseCounts(&t);
+            const uint32_t epoch = ArrivalEpoch(2 * round, false);
+            if (NeedsCountPaddingClear(world, t.sharedExpertNum, n, stride)) {
+                for (uint32_t src = 0; src < world; ++src) {
+                    const auto start = InactiveCountStart(src, world, n, stride, rail);
+                    std::fill_n(slots.begin() + start, stride - n, 0U);
+                }
+            }
+            for (uint32_t src = 0; src < world; ++src) {
+                if (round == 64 && src == late) continue;
+                for (uint32_t e = 0; e < n; ++e) {
+                    const auto slot = rail ? src * stride + e : (dense ? src * n + e : e * world + src);
+                    slots.at(slot) = epoch;
+                }
+            }
+            if (round == 64) {
+                for (uint32_t e = 0; e < n; ++e) {
+                    // No count may pass the epoch test before the late source publishes.
+                    assert(slots.at(late * stride + e) != epoch);
+                }
             }
         }
     }
@@ -181,6 +225,7 @@ int main()
     CheckEpochWrap();
     for (uint32_t experts : {6U, 7U}) {
         CheckFlashPolicy(experts);
+        CheckEp64LateSource(experts);
         CheckReuse(experts);
     }
 }
