@@ -55,7 +55,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
              py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false,
-             py::arg("x_fp4") = py::none(), py::arg("x_fp4_sf") = py::none())
+             py::arg("x_fp4") = py::none(), py::arg("x_fp4_sf") = py::none(),
+             py::arg("rms_weight") = py::none(), py::arg("rms_eps") = 1e-6)
         .def_property_readonly("is_a4w4", &Plan::is_a4w4)
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
         .def("_clock_sample", &Plan::clock_sample, py::arg("reset"))

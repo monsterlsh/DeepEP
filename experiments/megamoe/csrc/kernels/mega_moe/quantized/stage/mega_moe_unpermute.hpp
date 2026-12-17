@@ -16,6 +16,7 @@
 #include "../common/mega_moe_utils.hpp"
 #include "mega_moe_unpermute_fused.hpp"
 #include "mega_moe_sentinel.hpp"
+#include "mega_moe_combine_rms.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -367,8 +368,83 @@ __aicore__ inline void SelectCombineBank(PeermemInfo& mem, const MegaMoeOptimize
     }
 }
 
-// No remote wait is allowed here. The first incomplete token and the suffix
-// are handled by the existing post-handshake consumer, including real NaNs.
+#if defined(__DAV_C310__)
+// The Flash plan guarantees H5120/K6, pre-quant weighting and at most one
+// shared expert. Both sides of the output handshake use the same RMS order.
+template <bool CheckReady, bool Normalize>
+__aicore__ inline uint32_t ReduceFlashRows(const WorkRange& range, const MoeStageCommonConfig& common,
+                                           const Params& params)
+{
+    constexpr uint32_t H = 5120U, K = 6U, rows = H * K;
+    constexpr uint32_t offset = (K + 1U) * H * sizeof(bfloat16_t);
+    constexpr uint32_t weightOffset = offset + 256U;
+    constexpr uint32_t squaresOffset = weightOffset + H * sizeof(bfloat16_t);
+    static_assert(squaresOffset + 64U * sizeof(float) <= 256U * 1024U);
+    LocalTensor<bfloat16_t> tile(TPosition::VECCALC, 0U, rows + H);
+    LocalTensor<uint32_t> pending(TPosition::VECCALC, offset, 64U);
+    // The pre-weighted sum and the RMS variant have disjoint lifetimes here.
+    LocalTensor<float> weights(TPosition::VECCALC, weightOffset, 64U);
+    LocalTensor<bfloat16_t> gamma(TPosition::VECCALC, weightOffset, H);
+    LocalTensor<float> squares(TPosition::VECCALC, squaresOffset, 64U);
+    GlobalTensor<bfloat16_t> input, shared, output, rms;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+    if (common.sharedExpertNum)
+        shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    if constexpr (Normalize) {
+        rms.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.rmsWeight));
+    } else {
+        Duplicate(weights, 1.0F, 64U);
+    }
+    uint32_t lastSharedGroup = ~uint32_t{0};
+    for (uint32_t i = 0; i < range.count; ++i) {
+        const uint32_t token = range.start + i;
+        const uint32_t group = token / L1_TILE_M_256;
+        if (common.sharedExpertNum && group != lastSharedGroup) {
+            if constexpr (CheckReady) {
+                auto* counter = GetCombineSyncCounterAddress(
+                    reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr), group);
+                const auto policy = SelectSharedExpertPolicy(
+                    params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, 1U, common.tokenNum);
+                if (ReadGmByPassDCache(counter) != static_cast<int32_t>(Ops::Base::CeilDiv(H, policy.gmm2TileN))) return i;
+            } else {
+                WaitForSharedExpertResult<L1_TILE_M_256>(common, params, group, 0U);
+            }
+            lastSharedGroup = group;
+        }
+        if constexpr (Normalize) {
+            // Load once per active AIV, only after a potential early return.
+            if (i == 0U) DataCopy(gamma, rms, H);
+        }
+        DataCopy(tile, input[token * rows], rows);
+        if (common.sharedExpertNum) DataCopy(tile[rows], shared[token * H], H);
+        SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID0>();
+        auto* data = reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr());
+        if constexpr (CheckReady) {
+            CheckCombineTile(data, rows, reinterpret_cast<__ubuf__ uint32_t*>(pending.GetPhyAddr()));
+            SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID0>();
+            if (pending.GetValue(0) != 0U) return i;
+        }
+        if constexpr (Normalize) {
+            auto* sum = reinterpret_cast<__ubuf__ float*>(squares.GetPhyAddr());
+            FlashRmsCombineVf<H>(data, K + common.sharedExpertNum, sum);
+            FlashRmsNormVf<H>(data, reinterpret_cast<__ubuf__ bfloat16_t*>(gamma.GetPhyAddr()), params.rmsEps, sum);
+        } else {
+            auto* w = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr());
+            if (common.sharedExpertNum) WeightedUnpermuteVf<true>(data, w, K, H);
+            else WeightedUnpermuteVf<false>(data, w, K, H);
+        }
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+        DataCopy(output[token * H], tile, H);
+        SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID0>();
+    }
+    return range.count;
+}
+#endif
+
+// Early reduction never waits on a remote peer. An incomplete token and its
+// suffix are consumed after the handshake, including any real 0xffff values.
 __aicore__ inline uint32_t ReduceReadyPrefix(const TokenUnpermuteConfig& context,
                                              const MoeStageCommonConfig& common, const Params& params)
 {
@@ -376,42 +452,8 @@ __aicore__ inline uint32_t ReduceReadyPrefix(const TokenUnpermuteConfig& context
     if (params.tilingData->earlyReduce == 0U) return 0U;
     const auto range = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
     if (!range.count) return 0U;
-    constexpr uint32_t H = 5120U, K = 6U, rows = H * K;
-    constexpr uint32_t offset = (K + 1U) * H * sizeof(bfloat16_t);
-    LocalTensor<bfloat16_t> tile(TPosition::VECCALC, 0U, rows + H);
-    LocalTensor<uint32_t> pending(TPosition::VECCALC, offset, 64U);
-    LocalTensor<float> weights(TPosition::VECCALC, offset + 256U, 64U);
-    GlobalTensor<bfloat16_t> input, shared, output;
-    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
-    input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
-    if (common.sharedExpertNum)
-        shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
-    Duplicate(weights, 1.0F, 64U);  // Flash applies the six weights before activation quantization.
-    for (uint32_t i = 0; i < range.count; ++i) {
-        const uint32_t token = range.start + i;
-        if (common.sharedExpertNum) {
-            auto* counter = GetCombineSyncCounterAddress(
-                reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr), token / 256U);
-            const auto policy = SelectSharedExpertPolicy(
-                params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, 1U, common.tokenNum);
-            if (ReadGmByPassDCache(counter) != static_cast<int32_t>(Ops::Base::CeilDiv(H, policy.gmm2TileN))) return i;
-        }
-        DataCopy(tile, input[token * rows], rows);
-        if (common.sharedExpertNum) DataCopy(tile[rows], shared[token * H], H);
-        SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID0>();
-        auto* data = reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr());
-        CheckCombineTile(data, rows, reinterpret_cast<__ubuf__ uint32_t*>(pending.GetPhyAddr()));
-        SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID0>();
-        if (pending.GetValue(0) != 0U) return i;
-        auto* w = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr());
-        if (common.sharedExpertNum) WeightedUnpermuteVf<true>(data, w, K, H);
-        else WeightedUnpermuteVf<false>(data, w, K, H);
-        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
-        DataCopy(output[token * H], tile, H);
-        SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID0>();
-    }
-    return range.count;
+    return params.rmsWeight != nullptr ? ReduceFlashRows<true, true>(range, common, params)
+                                       : ReduceFlashRows<true, false>(range, common, params);
 #else
     return 0U;
 #endif
@@ -453,6 +495,12 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     if (tokenRange.count == 0U) {
         return;
     }
+#if defined(__DAV_C310__)
+    if (params.rmsWeight != nullptr) {
+        ReduceFlashRows<false, true>(tokenRange, common, params);
+        return;
+    }
+#endif
     int32_t jobLen = static_cast<int32_t>(tokenRange.count);
     int32_t jobOffset = static_cast<int32_t>(tokenRange.start);
     GlobalTensor<bfloat16_t> expandedX;

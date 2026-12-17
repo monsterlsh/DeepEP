@@ -70,6 +70,11 @@ public:
     {
         computeReplay_ = enabled;
     }
+    __aicore__ inline void SetRmsNorm(GM_ADDR weight, float eps)
+    {
+        params_.rmsWeight = weight;
+        params_.rmsEps = eps;
+    }
     __aicore__ inline void Init(GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1,
                                 GM_ADDR weight2, GM_ADDR xActiveMask, GM_ADDR weightScales1, GM_ADDR weightScales2,
                                 GM_ADDR scales, GM_ADDR sharedWeight1, GM_ADDR sharedWeight2,

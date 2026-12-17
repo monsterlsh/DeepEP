@@ -53,7 +53,8 @@ public:
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
         c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
-        c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt);
+        c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt,
+        c10::optional<torch::Tensor> rms_weight = c10::nullopt, double rms_eps = 1e-6);
 
     std::map<std::string, int64_t> flash_schedule() const;
     bool is_a4w4() const { return is_a4w4_; }

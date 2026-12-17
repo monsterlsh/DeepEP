@@ -25,6 +25,10 @@ def numerical_settings(config):
     if preset not in NUMERICS:
         raise ValueError(f"Unknown MegaMoE numerics: {preset}")
     pre = preset != "legacy"
+    rms_eps = config.get("rms_eps")
+    if rms_eps is not None and (not pre or config["model"]["hidden"] != 5120 or config["model"]["num_topk"] != 6
+                                or config["model"]["num_shared_experts"] > 1 or not 1.17549435e-38 <= rms_eps <= 3.4028234663852886e38):
+        raise ValueError("RMSNorm requires positive epsilon, Flash numerics and H5120 K6 S0/1")
     if pre and config["model"]["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
         raise ValueError("DeepGEMM requires A8W8 shared experts")
     return dict(
@@ -32,6 +36,7 @@ def numerical_settings(config):
         routed_mode="a4w4" if preset == "deepgemm-a4w4" else "a8w4",
         route_weight_before_quant=pre,
         activation_clamp=10.0 if pre else None,
+        **({"rms_eps": rms_eps} if rms_eps is not None else {}),
     )
 
 
@@ -343,6 +348,10 @@ def run(args, config, group):
     )
     prepared = api.transform_weights_for_mega_moe(*map(device_pair, raw), layout=layout)
     shared_raw, shared_kwargs = None, {}
+    if "rms_eps" in numerics:
+        from .reference import rms_weight_data
+        gamma = torch.from_numpy(rms_weight_data(model["hidden"], config["seed"])).to(device="npu", dtype=torch.bfloat16)
+        shared_kwargs.update(rms_weight=gamma, rms_eps=numerics["rms_eps"])
     if model["num_shared_experts"]:
         shared_raw = make_weights(
             model["num_shared_experts"],
@@ -356,7 +365,7 @@ def run(args, config, group):
             layout=layout,
             shared=True,
         )
-        shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
+        shared_kwargs.update(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
         if args.clock_align and select_call_backend(buffer, bs) != "mte":
             raise ValueError("Device clock alignment requires an MTE plan")

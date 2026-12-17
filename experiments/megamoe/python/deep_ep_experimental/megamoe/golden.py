@@ -229,6 +229,9 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             if completed == 1 or completed % 16 == 0:
                 print(f"[GOLDEN] BS={bs} ranks={ranks} experts_done={completed}", flush=True)
     output = bf16(output)
+    if "rms_eps" in spec:
+        from .reference import combine_rms_norm, rms_weight_data
+        output = combine_rms_norm(output, rms_weight_data(model["hidden"], spec["seed"]), spec["rms_eps"])
     return {
         rank: (
             output[index * len(selected) : (index + 1) * len(selected)],

@@ -170,3 +170,14 @@ def error_metrics(actual, expected):
         "relative_rmse": float(np.sqrt(np.mean(diff**2))) / denominator,
         "max_abs": float(np.abs(diff).max(initial=0)),
     }
+
+
+def rms_weight_data(hidden, seed):
+    return bf16(np.random.default_rng(seed + 300000).standard_normal(hidden, dtype=np.float32))
+
+
+def combine_rms_norm(combined, gamma, eps):
+    # DeepGEMM BF16 returns round the reduction before constructing the sum of squares.
+    rows = bf16(combined)
+    inv = np.float32(1.0) / np.sqrt(np.mean(rows * rows, axis=-1, keepdims=True) + np.float32(eps))
+    return bf16(rows * inv * bf16(gamma))

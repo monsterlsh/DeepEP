@@ -31,7 +31,8 @@ __schedmode__(1) __global__
                                                  GM_ADDR shared_weight2, GM_ADDR shared_weight_scales1,
                                                  GM_ADDR shared_weight_scales2, GM_ADDR y, GM_ADDR expert_token_nums,
                                                  GM_ADDR workspace, GM_ADDR timer, MegaMoeOptimizedTilingData tiling,
-                                                 uint64_t ffts_addr, bool compute_replay, GM_ADDR shared_x, GM_ADDR shared_sf)
+                                                 uint64_t ffts_addr, bool compute_replay, GM_ADDR shared_x, GM_ADDR shared_sf,
+                                                 GM_ADDR rms_weight, float rms_eps)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -43,6 +44,7 @@ __schedmode__(1) __global__
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, shared_x, shared_sf, timer);
+        op.SetRmsNorm(rms_weight, rms_eps);
         op.Process();
     } else if constexpr (IsA8W4) {
         MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, FuseGateUp>
@@ -51,6 +53,7 @@ __schedmode__(1) __global__
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, timer);
         op.SetComputeReplay(compute_replay);
+        op.SetRmsNorm(rms_weight, rms_eps);
         op.Process();
     } else {
         MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
@@ -67,7 +70,8 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
     uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
     uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
-    const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay, uint8_t* x_fp4, uint8_t* x_fp4_sf)
+    const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay, uint8_t* x_fp4, uint8_t* x_fp4_sf,
+    uint8_t* rms_weight, float rms_eps)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeOptimizedTilingData*>(tiling_host);
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "MegaMoE tiling ABI changed");
@@ -76,7 +80,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         mega_moe_optimized_kernel<false, false, true><<<block_dim, ub_bytes, stream>>>(
             context, x_fp4, x_fp4_sf, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, false, x, x_scales);
+            workspace, timer, tiling, ffts_addr, false, x, x_scales, rms_weight, rms_eps);
         return;
     }
     if (is_a8w4) {
@@ -104,11 +108,11 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr);
+            workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr, rms_weight, rms_eps);
     } else {
         mega_moe_optimized_kernel<false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr);
+            workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr, rms_weight, rms_eps);
     }
 }

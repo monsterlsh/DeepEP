@@ -94,6 +94,8 @@ struct Params {
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;
     MegaMoeOptimizedTilingData* tilingData;
+    GM_ADDR rmsWeight = nullptr;  // Optional BF16 [5120], applied after the routed and shared sum.
+    float rmsEps = 1.0e-6f;
 };
 
 enum class AddrUpdateMode : int32_t { GMM1, GMM2 };

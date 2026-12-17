@@ -46,6 +46,7 @@ def parse_args(argv=None):
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--rms-eps", type=float, help="Enable fused BF16 RMSNorm with this epsilon")
     parser.add_argument("--flash-profiles", type=Path, help="JSON keyed by precision/EP/E/S/BS")
     parser.add_argument("--wave-groups", type=int, choices=range(0, 17))
     parser.add_argument("--dispatch-slots", type=int, choices=(0, 2, 3, 4, 5, 6))
@@ -96,6 +97,8 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.rms_eps is not None:
+        config["rms_eps"] = args.rms_eps
     if args.flash_profiles is not None:
         config["flash_profiles"] = json.loads(args.flash_profiles.read_text(encoding="utf-8"))
     if args.wave_groups is not None or args.dispatch_slots is not None:

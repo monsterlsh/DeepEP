@@ -1246,6 +1246,8 @@ def _run(
     activation_clamp=None,
     soft_clamp=False,
     native_a4=False,
+    rms_weight=None,
+    rms_eps=1e-6,
 ):
     import torch
 
@@ -1271,6 +1273,16 @@ def _run(
     from .weights import WeightHandle
 
     b = sym_buffer
+    if rms_weight is not None:
+        if (not b.route_weight_before_quant or b.variable_token_counts or b.hidden != 5120
+                or b.num_topk != 6 or b.num_shared_experts > 1 or b._urma_capable or soft_clamp):
+            raise ValueError("RMSNorm requires a fixed-length Flash plan with pre-quantization weighting")
+        if (rms_weight.dtype != torch.bfloat16 or rms_weight.device != b._device or rms_weight.requires_grad
+                or tuple(rms_weight.shape) != (b.hidden,) or not rms_weight.is_contiguous()):
+            raise ValueError("rms_weight must be contiguous BF16 [H] on the buffer device")
+        if (isinstance(rms_eps, bool) or not isinstance(rms_eps, numbers.Real)
+                or not 1.17549435e-38 <= rms_eps <= 3.4028234663852886e38):
+            raise ValueError("rms_eps must be finite and positive in FP32")
     if native_a4 != (b.mma_type == "fp4xfp4"):
         raise ValueError("Use fp4_fp4_mega_moe with an fp4xfp4 buffer")
     if native_a4:
@@ -1423,7 +1435,7 @@ def _run(
         out.untyped_storage().data_ptr() in owner_bases
         or any(
             out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
-            for tensor in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, *prepared_inputs)
+            for tensor in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, rms_weight, *shared, *prepared_inputs)
             if tensor is not None
         )
     ):
@@ -1480,7 +1492,7 @@ def _run(
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
         if stats.untyped_storage().data_ptr() in owner_bases or any(
             stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
-            for t in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, out, timer, *shared, *prepared_inputs)
+            for t in (data, scales, topk_idx, topk_weights, w1, w2, s1, s2, out, timer, rms_weight, *shared, *prepared_inputs)
             if t is not None
         ):
             raise ValueError("Cumulative stats must not alias inputs, output or timer")
@@ -1568,6 +1580,12 @@ def _run(
                     native_args = (use_optimized, encoded_clamp, routed_table, shared_table)
                 elif use_optimized or activation_clamp is not None:
                     native_args = (use_optimized, encoded_clamp)
+                if rms_weight is not None:
+                    if not use_optimized or force_s0_mte:
+                        raise ValueError("Fused RMSNorm requires optimized weights and A8W8 shared experts")
+                    if not native_a4:
+                        native_args = (True, encoded_clamp, routed_table, shared_table, False, None, None)
+                    native_args += (rms_weight, float(rms_eps))
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *call_shared, out, *native_args
                 )
@@ -1610,7 +1628,7 @@ def fp4_fp4_mega_moe(
     y: Tensor, l1_weights: WeightPair, l2_weights: WeightPair, sym_buffer: SymmBuffer,
     shared_l1_weights: WeightPair | None = None, shared_l2_weights: WeightPair | None = None,
     cumulative_local_expert_recv_stats: Tensor | None = None, recipe=(1, 1, 32),
-    activation="swiglu", activation_clamp=10.0, fast_math=True, *, x=None, timer=None,
+    activation="swiglu", activation_clamp=10.0, fast_math=True, *, x=None, timer=None, rms_weight=None, rms_eps=1e-6,
 ) -> None:
     """Launch both routed GMMs in MXFP4. Shared GMMs consume independent FP8 data."""
     import torch
@@ -1623,7 +1641,7 @@ def fp4_fp4_mega_moe(
     _run((sym_buffer.x[:bs], sym_buffer.x_sf[:bs]), sym_buffer.topk_idx[:bs], sym_buffer.topk_weights[:bs],
          l1_weights, l2_weights, sym_buffer, shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
          out=y, timer=timer, cumulative_stats=cumulative_local_expert_recv_stats,
-         activation_clamp=activation_clamp, native_a4=True)
+         activation_clamp=activation_clamp, native_a4=True, rms_weight=rms_weight, rms_eps=rms_eps)
 
 
 def fp8_fp4_mega_moe(
@@ -1641,6 +1659,8 @@ def fp8_fp4_mega_moe(
     *,
     x: Tensor | None = None,
     timer: Tensor | None = None,
+    rms_weight: Tensor | None = None,
+    rms_eps: float = 1e-6,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -1675,6 +1695,8 @@ def fp8_fp4_mega_moe(
         cumulative_stats=cumulative_local_expert_recv_stats,
         activation_clamp=activation_clamp,
         soft_clamp=activation == "swiglu_soft_clamp",
+        rms_weight=rms_weight,
+        rms_eps=rms_eps,
     )
 
 
