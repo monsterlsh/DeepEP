@@ -224,7 +224,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
-           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4)
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, bool peer_put)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
@@ -282,7 +282,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
-            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4);
+            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put);
         workspace_bytes = is_a4w4 ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }

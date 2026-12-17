@@ -198,6 +198,7 @@ struct MegaMoeOptimizedTilingData {
     uint32_t maxTilesPerExpert;  // GMM1 tile 状态位区每 expert 的容量，按交织调度的完整 N 上界预留
     uint8_t actMode;             // MegaMoeOptimizedImpl::MegaMoeActMode 的底层协议值
     uint8_t actSubMode;          // MegaMoeOptimizedImpl::MegaMoeActSubMode 的底层协议值
+    uint8_t peerPutMode{0};  // Dedicated SHMEM queues reserved by all ranks for this MTE plan.
     float activationAlpha;       // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
     float activationBeta;        // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
     uint32_t mGroupsPerWave;     // 每个 routed expert Wave 消费的 256-row M 分组数

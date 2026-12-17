@@ -792,7 +792,10 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
         count = count < WAVE_COMBINE_META_INFO_TOKEN_CAPACITY ? count : WAVE_COMBINE_META_INFO_TOKEN_CAPACITY;
         OptimizedAscendTimerTileScope rows(
             timer.Enabled() ? &timer : nullptr,
-            persistentSequence != nullptr ? OptimizedAscendTimer::AIV_COMBINE_ISSUE : OptimizedAscendTimer::AIV_COMBINE,
+            // When dedicated queues were requested, reserve ISSUE for rows
+            // actually posted via UDMA. A missing QP table falls back here.
+            persistentSequence != nullptr && params.tilingData->peerPutMode == 0U
+                ? OptimizedAscendTimer::AIV_COMBINE_ISSUE : OptimizedAscendTimer::AIV_COMBINE,
             owned.start + done, static_cast<uint32_t>(-1), count);
         if constexpr (!InputReadyChecked) {
             if (done == 0U) {

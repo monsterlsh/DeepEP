@@ -17,6 +17,7 @@ from deep_ep_experimental.megamoe import api, backend as policy
     [
         (384, {}, "", "", True, "urma"),
         (448, {}, "auto", "dedicated", True, "urma"),
+        (384, {"combine_transport": "mte"}, "", "", True, "mte"),
         (384, {"num_shared_experts": 0}, "", "", True, "mte"),
         (448, {"num_shared_experts": 0}, "auto", "dedicated", True, "mte"),
         (320, {}, "", "", True, "mte"),

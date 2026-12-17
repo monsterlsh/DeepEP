@@ -39,7 +39,7 @@ public:
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
-         int64_t shared_intermediate = 0, bool is_a4w4 = false);
+         int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(

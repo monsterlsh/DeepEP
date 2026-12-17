@@ -38,13 +38,13 @@ PYBIND11_MODULE(_C, module)
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
-                      c10::optional<torch::Tensor>, int64_t, bool>(),
+                      c10::optional<torch::Tensor>, int64_t, bool, bool>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),
-             py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false)
+             py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false, py::arg("peer_put") = false)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),

@@ -123,6 +123,7 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        combine_transport: str = "auto",
     ):
         import torch
         import torch.distributed as dist
@@ -135,6 +136,7 @@ class SymmBuffer:
         mte_capable = True
         urma_capable = False
         urma_clos = False
+        peer_put = False
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -146,6 +148,8 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
+            if combine_transport not in ("auto", "mte", "hybrid"):
+                raise ValueError("combine_transport must be auto, mte or hybrid")
             if mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
             if activation != "swiglu" and (activation != "swiglu_soft_clamp" or mma_type != "fp8xfp4"):
@@ -197,6 +201,25 @@ class SymmBuffer:
                     mma_type,
                     num_shared_experts,
                 )
+                if combine_transport != "auto":
+                    if not mte_capable:
+                        raise ValueError("Explicit Combine transport requires an MTE compute plan")
+                    session_backend = "mte"
+                # Do not enable peer puts based only on the presence of a global QP table.
+                # The whole group must reserve dedicated queues before creating the session.
+                if (size == 64 and hidden == 5120 and intermediate_hidden == 2304
+                        and num_topk == 6 and num_experts in (384, 448) and num_shared_experts in (0, 1)
+                        and mma_type in ("fp8xfp4", "fp4xfp4") and not variable_token_counts and not need_grad
+                        and activation == "swiglu" and session_backend == "mte" and combine_transport != "mte"):
+                    import os
+                    from .backend import _board_supports_udma, get_backend_override
+                    eligible = num_shared_experts == 1 or mma_type == "fp4xfp4" or combine_transport == "hybrid"
+                    peer_put = (eligible and get_backend_override() is None and _board_supports_udma()
+                                and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated"))
+                if combine_transport == "hybrid" and not (peer_put and ranks_per_node == 8
+                                                          and num_max_tokens_per_rank <= 1024):
+                    raise ValueError("Hybrid Combine requires EP64, BS <= 1024, 8 consecutive ranks per node, "
+                                     "auto backend and dedicated UDMA queues")
                 urma_capable = session_backend == "urma"
                 if urma_capable:
                     import os
@@ -254,6 +277,8 @@ class SymmBuffer:
             save_dispatched_x,
             route_weight_before_quant,
             variable_token_counts,
+            combine_transport,
+            peer_put,
             session_backend,
             urma_clos,
         )
@@ -376,17 +401,9 @@ class SymmBuffer:
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
-        # Keep the optimized MTE plan and its window layout. Only Combine
-        # needs extra queue pairs, one dedicated SHMEM QP per destination.
-        if (not bf16 and size == 64 and hidden == 5120 and intermediate_hidden == 2304
-                and num_topk == 6 and num_experts in (384, 448) and num_shared_experts == 1
-                and mma_type == "fp8xfp4" and not variable_token_counts and not need_grad
-                and activation == "swiglu" and session_backend == "mte"):
-            import os
-            from .backend import _board_supports_udma, get_backend_override
-            if (get_backend_override() is None and _board_supports_udma()
-                    and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")):
-                runtime_kwargs["backend"] = "urma"
+        self.peer_queues_reserved = peer_put
+        if peer_put:
+            runtime_kwargs["backend"] = "urma"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if bf16:
             self._runtime.barrier()
@@ -522,6 +539,8 @@ class SymmBuffer:
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
             extra_kwargs = {}
+            if self.peer_queues_reserved and bs <= 1024:
+                extra_kwargs["peer_put"] = True
             if self.mma_type == "fp4xfp4":
                 extra_kwargs["is_a4w4"] = True
             if call_backend != "mte":

@@ -13,14 +13,9 @@
 #include "common/mega_moe_schedule_policy.hpp"
 #include "common/gmm2_aiv_completion.hpp"
 #include "mega_moe_arch35.hpp"
-#include "shmem.h"
+#include "stage/mega_moe_peer_combine.hpp"
 
 namespace MegaMoeOptimizedImpl {
-#if ACLSHMEM_UDMA_SUPPORTED
-inline constexpr aclshmemx_udma_op_config_t FlashPutDeferred{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
-inline constexpr aclshmemx_udma_op_config_t FlashPutRO{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
-#endif
-
 
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
@@ -79,12 +74,7 @@ public:
 #if ACLSHMEM_UDMA_SUPPORTED
         if constexpr (g_coreType == AIV) {
             if (!this->dualQuiet_ || GetSubBlockIdx() != 1U) return;
-            timer_.StartSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
-            for (uint32_t bank = 0U; bank < 2U; ++bank) {
-                if ((postedPeers_ >> bank) & 1U)
-                    aclshmemx_udma_qp_quiet(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank, 0U);
-            }
-            timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
+            QuietFlashPeerQueues(gmmExecutionConfig_.blockJob.jobIndex, postedPeers_, timer_);
         }
 #endif
     }
@@ -203,72 +193,8 @@ private:
     }
 #if ACLSHMEM_UDMA_SUPPORTED
     bool peerPut_ = false;
+    uint32_t queueMask_ = 0U;
     uint32_t postedPeers_ = 0U;
-
-    __aicore__ inline bool UsePeerPut() const
-    {
-        return commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
-            commonConfig_.tokenNum > 0U && commonConfig_.tokenNum <= 1024U &&
-            sharedExpertNum_ == 1U && params_.tilingData->variableTokenCounts == 0U &&
-            (commonConfig_.moeExpertPerRank == 6U || commonConfig_.moeExpertPerRank == 7U) &&
-            params_.tilingData->topK == 6U && params_.tilingData->hiddenDim == 4608U &&
-            gmmExecutionConfig_.blockJob.totalJobs == 32U &&
-            (aclshmemi_get_state()->topo_list[commonConfig_.rankId ^ 1U] & ACLSHMEM_TRANSPORT_UDMA) != 0U &&
-            aclshmemi_udma_qp_info_fetch() != nullptr;
-    }
-
-    // Contiguous Dispatch preserves source ordering. Assign both halves of the peer
-    // table to the same physical AIV1 for every wave, with one writer per peer QP.
-    __aicore__ inline void SendPeerSlice(const AivTaskCursor& cursor, uint32_t rows)
-    {
-        const auto& begin = cursor.slice.begin;
-        const uint32_t first = static_cast<uint32_t>(begin.globalTokenIndex);
-        const uint32_t end = first + rows;
-        constexpr uint32_t bytes = 5120U * sizeof(bfloat16_t);
-        const auto& prefix = tokenDispatchScratch_.cumsumInfoTensor;
-        timer_.SetWave(static_cast<int64_t>(cursor.wave));
-        timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
-        OptimizedAscendTimerTileScope span(timer_.Enabled() ? &timer_ : nullptr,
-            OptimizedAscendTimer::AIV_COMBINE_ISSUE, 0U, static_cast<uint32_t>(-1), rows);
-        for (uint32_t bank = 0U; bank < 2U; ++bank) {
-            const uint32_t peer = gmmExecutionConfig_.blockJob.jobIndex + 32U * bank;
-            const uint32_t idx = begin.expertIdx * 64U + peer;
-            const uint32_t lo = idx == 0U ? 0U : static_cast<uint32_t>(prefix.GetValue(idx-1U));
-            const uint32_t hi = static_cast<uint32_t>(prefix.GetValue(idx));
-            const uint32_t a = lo > first ? lo : first;
-            const uint32_t b = hi < end ? hi : end;
-            if (a >= b) continue;
-            if (peer == commonConfig_.rankId) {
-                CombineWaveTokenRange(commonConfig_,waveCombineBuffers_,waveCombineScratch_,params_,
-                    params_.workspaceInfo.gmm2MmadResPtr, a, b-a, a, combineRowSequence_);
-                continue;
-            }
-            // One batch per destination, with at most sixteen 64-byte descriptors.
-            // Reuse the staging area that the scalar route reader leaves untouched.
-            aclshmemx_submit_state_t batch{};
-            auto ub = reinterpret_cast<__ubuf__ uint8_t*>(waveCombineScratch_.metaInfoTensor.GetPhyAddr());
-            for (uint32_t row = a; row < b; ++row) {
-                auto ptr = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr) +
-                    static_cast<uint64_t>(row) * META_INFO_SIZE;
-                const uint32_t tag = static_cast<uint32_t>(ReadGmByPassDCache(ptr + RANK_ID));
-                const uint64_t flat = (tag >> 31U) ? (tag & 0xffffU) :
-                    CombineImpl::GetCombineDstRowIndex(CombineImpl::LoadGmCombineTokenRoute(params_, row), params_);
-                auto dst = params_.peermemInfo.combineSendPtr + flat * bytes;
-                auto src = params_.workspaceInfo.gmm2MmadResPtr + static_cast<uint64_t>(row) * bytes;
-                if (b - a < 4U) {
-                    aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,FlashPutRO>(dst,src,nullptr,bytes,peer,0U,0U);
-                } else if (row + 1U == b || (row - a) % 16U == 15U) {
-                    aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_MTE3,FlashPutRO>(
-                        dst,src,ub,bytes,peer,0U,4U,aclshmemx_submit_t(batch));
-                } else {
-                    aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_MTE3,FlashPutDeferred>(
-                        dst,src,ub,bytes,peer,0U,4U,aclshmemx_defer_t(batch));
-                }
-            }
-            postedPeers_ |= 1U << bank;
-        }
-        timer_.ClearSlice();
-    }
 #endif
 
     int32_t gmm2IssuedSequence_ = 0;
@@ -606,7 +532,13 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
         // Slices are consumed in order. For a short slice its number
         // of producers is exactly the advance of the round-robin cursor.
         this->observedProducers_ += GetTokenCombineProducerCount(commonConfig_, waveCombineJob_, rows);
-        SendPeerSlice(cursor, rows);
+        timer_.SetWave(static_cast<int64_t>(cursor.wave));
+        timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
+        postedPeers_ |= SendFlashPeerSlice(
+            commonConfig_, params_, tokenDispatchScratch_.cumsumInfoTensor, waveCombineJob_.jobIndex, queueMask_,
+            begin.expertIdx, static_cast<uint32_t>(begin.globalTokenIndex), rows, waveCombineBuffers_,
+            waveCombineScratch_, combineRowSequence_, timer_);
+        timer_.ClearSlice();
         return true;
     }
 #endif
@@ -699,7 +631,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     int32_t& readySequence)
 {
 #if ACLSHMEM_UDMA_SUPPORTED
-    peerPut_ = this->peerExport_;
+    if (peerPut_) {
+        queueMask_ = FlashPeerQueueMask(commonConfig_.rankId, params_.tilingData->dispatchRanksPerNode,
+                                        waveCombineJob_.jobIndex);
+    }
 #endif
     ExpertTokenPosition dispatch{};
     if (computeReplay_) {
@@ -806,15 +741,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     DrainDispatchCopyBuffers<ActivationType, QuantScaleOutType, false>(tokenDispatchConfig_, params_,
                                                                        tokenDispatchScratch_, dispatchAsync_.progress);
 #if ACLSHMEM_UDMA_SUPPORTED
-    if (postedPeers_ && !this->dualQuiet_) {
-        // Time the two QP drains without moving any completion boundary.
-        timer_.StartSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
-        for (uint32_t bank = 0U; bank < 2U; ++bank) {
-            if ((postedPeers_ >> bank) & 1U)
-                aclshmemx_udma_qp_quiet(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank, 0U);
-        }
-        timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
-    }
+    if (!this->dualQuiet_) QuietFlashPeerQueues(waveCombineJob_.jobIndex, postedPeers_, timer_);
 #endif
     DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);
     timer_.ClearSlice();
@@ -886,7 +813,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     DispatchBuffInit();
 #if ACLSHMEM_UDMA_SUPPORTED
     if constexpr (g_coreType == AIV) {
-        this->peerExport_ = !computeReplay_ && UsePeerPut() && params_.tilingData->blockAivNum == 64U;
+        peerPut_ = !computeReplay_ && UseFlashPeerRows(*params_.tilingData, waveCombineJob_.totalJobs) &&
+                   HasFlashPeerQueues();
+        // S0 keeps the standard output handshake after every owner drains its
+        // queues. S1 may overlap the final quiet with the existing SO protocol.
+        this->peerExport_ = peerPut_ && sharedExpertNum_ == 1U;
     }
 #endif
     uint32_t groupsMod32 = 0U;

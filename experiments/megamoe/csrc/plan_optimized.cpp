@@ -61,7 +61,8 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
 OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, uint32_t topk, uint32_t local_experts,
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
-                                bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4)
+                                bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4,
+                                bool peer_put)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -82,6 +83,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                           is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
+    t.peerPutMode = peer_put ? 1U : 0U;
     t.topkWeightsPrefetch = route_weight_before_quant ? 1 : 0;
     t.actMode = static_cast<uint8_t>(optimized::MegaMoeActMode::SWIGLU);
     t.actSubMode = static_cast<uint8_t>(optimized::MegaMoeActSubMode::DEFAULT);

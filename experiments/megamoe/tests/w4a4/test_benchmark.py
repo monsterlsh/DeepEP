@@ -127,7 +127,7 @@ def test_native_a4w4_benchmark(backend, tmp_path, monkeypatch, experts, shared, 
         optimized_available = True
         last_launched_backend = "mte"
 
-        def __init__(self, *args, is_a4w4):
+        def __init__(self, *args, is_a4w4, peer_put=False):
             assert is_a4w4 and args[13]  # route_weight_before_quant
             super().__init__(*args)
             self.is_a4w4 = prepared_mode == "a4w4"
