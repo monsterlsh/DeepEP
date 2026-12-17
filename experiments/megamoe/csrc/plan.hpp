@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <vector>
 #include <string>
 #include <tuple>
@@ -39,7 +40,8 @@ public:
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
-         int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false, bool early_reduce = false);
+         int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false, bool early_reduce = false,
+         uint32_t wave_groups = 0, uint32_t dispatch_slots = 0);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -53,6 +55,7 @@ public:
         c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
         c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt);
 
+    std::map<std::string, int64_t> flash_schedule() const;
     bool is_a4w4() const { return is_a4w4_; }
     void warmup_jit(uint32_t shared_mode = 0);
     torch::Tensor clock_sample(bool reset) const;

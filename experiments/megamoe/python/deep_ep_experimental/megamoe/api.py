@@ -125,6 +125,8 @@ class SymmBuffer:
         variable_token_counts: bool = False,
         combine_transport: str = "auto",
         early_reduce: bool = False,
+        wave_groups: int = 0,
+        dispatch_slots: int = 0,
     ):
         import torch
         import torch.distributed as dist
@@ -149,12 +151,17 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if type(early_reduce) is not bool or (early_reduce and not (
+            integer("wave_groups", wave_groups, 0, 16)
+            integer("dispatch_slots", dispatch_slots, 0, 6)
+            if dispatch_slots == 1:
+                raise ValueError("dispatch_slots must be 0 (automatic) or 2..6")
+            tune = early_reduce or wave_groups or dispatch_slots
+            if type(early_reduce) is not bool or (tune and not (
                     size in (8, 16, 32, 64) and num_experts in (384, 448) and num_topk == 6
                     and num_max_tokens_per_rank <= 1024 and hidden == 5120 and intermediate_hidden == 2304
                     and mma_type in ("fp8xfp4", "fp4xfp4") and num_shared_experts <= 1
                     and route_weight_before_quant and not variable_token_counts and activation == "swiglu")):
-                raise ValueError("early_reduce requires the fixed-length DeepGEMM Flash preset")
+                raise ValueError("Tuning requires the fixed-length DeepGEMM Flash preset")
             if combine_transport not in ("auto", "mte", "hybrid"):
                 raise ValueError("combine_transport must be auto, mte or hybrid")
             if mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
@@ -208,7 +215,7 @@ class SymmBuffer:
                     mma_type,
                     num_shared_experts,
                 )
-                if combine_transport != "auto" or early_reduce:
+                if combine_transport != "auto" or tune:
                     if not mte_capable:
                         raise ValueError("Explicit Combine transport requires an MTE compute plan")
                     session_backend = "mte"
@@ -286,6 +293,8 @@ class SymmBuffer:
             variable_token_counts,
             combine_transport,
             early_reduce,
+            wave_groups,
+            dispatch_slots,
             peer_put,
             session_backend,
             urma_clos,
@@ -410,6 +419,8 @@ class SymmBuffer:
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
+        self._wave_groups = wave_groups
+        self._dispatch_slots = dispatch_slots
         self.early_reduce = early_reduce
         self.peer_queues_reserved = peer_put
         if peer_put:
@@ -558,6 +569,8 @@ class SymmBuffer:
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
             extra_kwargs = {}
+            if self._wave_groups or self._dispatch_slots:
+                extra_kwargs.update(wave_groups=self._wave_groups, dispatch_slots=self._dispatch_slots)
             if self.early_reduce:
                 extra_kwargs["early_reduce"] = True
             if self.peer_queues_reserved and bs <= 1024:
@@ -692,6 +705,10 @@ class SymmBuffer:
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
+
+    @property
+    def flash_schedule(self):
+        return dict(getattr(self._plan, "flash_schedule", {}))
 
     @property
     def routed_mode(self) -> str:
@@ -1540,8 +1557,8 @@ def _run(
                     tiled = False
                 use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
-                if b.early_reduce and (not use_optimized or force_s0_mte):
-                    raise ValueError("Early reduction requires optimized routed weights and FP8 shared experts")
+                if (b.early_reduce or b._wave_groups or b._dispatch_slots) and (not use_optimized or force_s0_mte):
+                    raise ValueError("Tuning requires optimized routed weights and FP8 shared experts")
                 if native_a4:
                     if not use_optimized or b.routed_mode != "a4w4":
                         raise RuntimeError("Native A4W4 kernel unavailable in the active wheel")

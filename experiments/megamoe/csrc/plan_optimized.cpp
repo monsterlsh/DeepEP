@@ -62,7 +62,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4,
-                                bool peer_put, bool early_reduce)
+                                bool peer_put, bool early_reduce,
+                                uint32_t wave_groups, uint32_t dispatch_slots)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -91,6 +92,10 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.activationAlpha = 1.0F;
     t.activationBeta = 1.0F;
     t.mGroupsPerWave = optimized::CalcWaveMGroupsPerWave(is_a8w4 && !is_a4w4, bs, hidden_dim, h, platform.aic);
+    if (wave_groups > 0) {
+        TORCH_CHECK(wave_groups <= 16, "Wave group count exceeds 16");
+        t.mGroupsPerWave = wave_groups;
+    }
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
@@ -99,6 +104,13 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     if (is_a8w4 && !is_a4w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
                                    optimized::Aiv1AsyncEvents::CombineSlots, 1U);
+    }
+    // Only shrink the fitted prefetch ring. Each owner still has at least
+    // two hardware event slots, and host and device use identical strides.
+    if (dispatch_slots > 0) {
+        TORCH_CHECK(dispatch_slots >= 2 && dispatch_slots <= static_cast<uint32_t>(t.dispatchBufferConfig.bufferCount),
+                    "Dispatch slots must fit the host UB budget");
+        t.dispatchBufferConfig.bufferCount = static_cast<int32_t>(dispatch_slots);
     }
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
@@ -126,6 +138,20 @@ void init_combine_banks(uint64_t address, int64_t bytes, int64_t world, int64_t 
     const int64_t offset = optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params) - bank;
     TORCH_CHECK(offset > 0 && bytes >= offset + bank * 2, "Insufficient space for BF16 combine banks");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address + offset), bank * 2, 0xff, bank * 2));
+}
+
+std::map<std::string, int64_t> Plan::flash_schedule() const
+{
+    if (!optimized_tiling_) return {};
+    const auto& t = *optimized_tiling_;
+    const auto& c = t.dispatchBufferConfig;
+    const auto metadata = AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) +
+                          AlignUp(t.moeExpertPerRank * 4U, 32U);
+    const auto dispatch = metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
+    return {{"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
+            {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
+            {"ub_capacity_bytes", platform_.ub}, {"peer_put", t.peerPutMode},
+            {"combine_banks", 1 + t.earlyReduce}, {"routed_bits", is_a4w4_ ? 4 : 8}};
 }
 
 void Plan::enable_compute_replay()

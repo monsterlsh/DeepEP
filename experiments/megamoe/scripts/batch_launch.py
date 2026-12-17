@@ -46,6 +46,9 @@ def parse_args(argv=None):
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--numerics", choices=NUMERICS, help="Override the numerical preset")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--flash-profiles", type=Path, help="JSON keyed by precision/EP/E/S/BS")
+    parser.add_argument("--wave-groups", type=int, choices=range(0, 17))
+    parser.add_argument("--dispatch-slots", type=int, choices=(0, 2, 3, 4, 5, 6))
     parser.add_argument("--early-reduce", type=int, choices=(0, 1))
     parser.add_argument("--combine-transport", choices=("auto", "mte", "hybrid"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
@@ -93,6 +96,11 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.flash_profiles is not None:
+        config["flash_profiles"] = json.loads(args.flash_profiles.read_text(encoding="utf-8"))
+    if args.wave_groups is not None or args.dispatch_slots is not None:
+        config["wave_groups"] = args.wave_groups or 0
+        config["dispatch_slots"] = args.dispatch_slots or 0
     if args.early_reduce is not None:
         config["early_reduce"] = bool(args.early_reduce)
     if args.combine_transport is not None:

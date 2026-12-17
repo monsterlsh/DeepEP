@@ -216,6 +216,23 @@ def main():
         raise
 
 
+def flash_options(config, world, routed):
+    """Use measured overrides only for the exact precision, EP, E, S and BS."""
+    schedule = config.get("flash_profiles", {})
+    model = config["model"]
+    allowed = {"combine_transport", "early_reduce", "wave_groups", "dispatch_slots"}
+    selected = []
+    for bs in config["bs_values"]:
+        key = f"{routed}/{world}/{model['num_experts']}/{model['num_shared_experts']}/{bs}"
+        options = schedule.get(key, {})
+        if not isinstance(options, dict) or set(options) - allowed:
+            raise ValueError(f"Invalid Flash tuning options for {key}")
+        selected.append({**options, **{k: config[k] for k in allowed if k in config}})
+    if any(row != selected[0] for row in selected[1:]):
+        raise ValueError("Different Flash profiles require one launch per BS via batch_launch.py")
+    return selected[0]
+
+
 def run(args, config, group):
     numerics = numerical_settings(config)
     a4 = numerics["routed_mode"] == "a4w4"
@@ -296,14 +313,17 @@ def run(args, config, group):
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
+    options = flash_options(config, world, numerics["routed_mode"])
     buffer = api.SymmBuffer(
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         mma_type="fp4xfp4" if a4 else "fp8xfp4",
         route_weight_before_quant=numerics["route_weight_before_quant"],
-        early_reduce=config.get("early_reduce", False),
-        combine_transport=config.get("combine_transport", "auto"),
+        wave_groups=options.get("wave_groups", 0),
+        dispatch_slots=options.get("dispatch_slots", 0),
+        early_reduce=options.get("early_reduce", False),
+        combine_transport=options.get("combine_transport", "auto"),
         **model,
     )
 
@@ -369,12 +389,13 @@ def run(args, config, group):
             raise RuntimeError(f"Prepared {routed} plan for requested {numerics['routed_mode']} at BS={bs}")
         if bs == config["bs_values"][0]:
             manifest.update(routed_mode=routed, routed_gmm1=routed, routed_gmm2=routed,
-                            combine_transport=config.get("combine_transport", "auto"),
+                            combine_transport=options.get("combine_transport", "auto"),
                             peer_queues_reserved=buffer.peer_queues_reserved, early_reduce=buffer.early_reduce)
             (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         (case / "resources.json").write_text(
             json.dumps(
                 dict(
+                    flash_schedule=buffer.flash_schedule,
                     workspace_bytes=buffer.workspace_bytes,
                     symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
                     prepared_bs=bs,
