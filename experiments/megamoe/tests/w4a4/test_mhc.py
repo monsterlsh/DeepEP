@@ -92,7 +92,10 @@ def test_invalid_buffer_and_aliases_fail_before_writes(torch):
     b.x_fp4_sf = torch.empty(5, 320, dtype=torch.float8_e8m0fnu)[:, ::2]
     with pytest.raises(ValueError, match="contiguous"):
         mhc.mhc_outputs(b, 2)
-    b._runtime.ensure_alive = lambda: (_ for _ in ()).throw(RuntimeError("destroyed"))
+    def destroyed():
+        raise RuntimeError("destroyed")
+
+    b._runtime.ensure_alive = destroyed
     with pytest.raises(RuntimeError, match="destroyed"):
         mhc.mhc_outputs(b, 2)
 
@@ -122,8 +125,7 @@ def test_quantize_normalized_bf16_directly_into_destinations(torch, a4):
         assert not torch.equal(b.x_sf[:3].view(torch.uint8), b.x_fp4_sf[:3].view(torch.uint8))
 
 
-def make_inputs(torch, rows=3):
-    hidden = 1024
+def make_inputs(torch, rows=3, hidden=1024):
     rng = torch.Generator().manual_seed(81)
 
     def values(*shape):
@@ -229,3 +231,14 @@ def test_native_fp4_and_torch_fp8_against_cpu(torch):
     x = activations(torch).npu()
     mhc.quantize_mhc_input(b, x)
     check_quantized(torch, b, x)
+    args, state = make_inputs(torch, hidden=b.hidden)
+    cpu_y = torch.empty_like(args["x"])
+    mhc.mega_mhc(**args, **state, y_bf16=cpu_y)
+    device_inputs = {k: v.npu() if isinstance(v, torch.Tensor) else v for k, v in args.items()}
+    device_state = {k: torch.empty_like(v, device="npu") for k, v in state.items()}
+    y = torch.empty_like(x)
+    mhc.mega_mhc(**device_inputs, **device_state, y_bf16=y, **b.mhc_outputs(len(y)))
+    for key, value in device_state.items():
+        torch.testing.assert_close(value.cpu(), state[key], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(y.cpu(), cpu_y, rtol=0.008, atol=1e-5)
+    check_quantized(torch, b, y)

@@ -33,7 +33,7 @@ forward on the same stream, or order the streams explicitly.
 
 
 def _check(name, tensor, shape, dtype, device, *, column=False):
-    if tensor is None or tensor.dtype != dtype or tensor.device != device or tuple(tensor.shape) != shape:
+    if getattr(tensor, "dtype", None) != dtype or tensor.device != device or tuple(tensor.shape) != shape:
         raise ValueError(f"{name} must have shape {shape}, dtype {dtype} and device {device}")
     if column:
         if tensor.stride(0) != 1 or tensor.stride(1) < shape[0] or tensor.stride(1) % 4:
@@ -98,7 +98,10 @@ def _fp4(y):
         data, scale = torch_npu.npu_dynamic_mx_quant(
             y, dst_type=torch_npu.float4_e2m1fn_x2, block_size=32, scale_alg=2, dst_type_max=7.25
         )
-        return data.view(torch.int8), scale.contiguous().view(torch.int16).reshape(y.shape[0], y.shape[1] // 64)
+        rows, hidden = y.shape
+        return data.view(torch.int8).reshape(rows, hidden // 2), scale.contiguous().view(torch.int16).reshape(
+            rows, hidden // 64
+        )
 
     # Torch reference for CPU tests. Round E2M1 midpoint ties to even.
     blocks = y.float().reshape(y.shape[0], -1, 32)
@@ -138,7 +141,7 @@ def quantize_mhc_input(buffer, y_bf16):
     """Fill buffered MX inputs from the same finite BF16 [T,H] normalized activation."""
     import torch
 
-    if y_bf16.ndim != 2:
+    if getattr(y_bf16, "ndim", None) != 2:
         raise ValueError("y_bf16 must have shape [T, H]")
     rows = y_bf16.shape[0]
     outputs = mhc_outputs(buffer, rows)
@@ -165,7 +168,7 @@ def mega_mhc(
     """
     import torch
 
-    if x.ndim != 2 or x.shape[1] <= 0 or x.shape[1] % 1024:
+    if getattr(x, "ndim", None) != 2 or x.shape[1] <= 0 or x.shape[1] % 1024:
         raise ValueError("x must have shape [T, H] with positive H divisible by 1024")
     if hc_mult != 4 or type(num_sinkhorn_iters) is not int or num_sinkhorn_iters < 1:
         raise ValueError("hc_mult must be 4 and num_sinkhorn_iters must be a positive integer")
@@ -219,12 +222,14 @@ def mega_mhc(
     with torch.no_grad():
         updated = x.float().unsqueeze(1) * post_mix + comb_res_mix.transpose(1, 2) @ residual.float()
         new_residual.copy_(updated)
+        del updated
         state = new_residual.float()
         # The incoming pre-mix applies to this layer. The projected pre-mix
         # belongs to the next layer and must never feed this RMSNorm.
         norm_input = (state * shifted_prev_mix).sum(1).bfloat16().float()
         logits = state.flatten(1) @ fn.T
         logits *= torch.rsqrt(state.square().mean((1, 2)) + hc_norm_eps).unsqueeze(1)
+        del state
         gains = torch.cat((mix_scales[0].expand(4), mix_scales[1].expand(4), mix_scales[2].expand(16)))
         logits = logits * gains + mix_bases
         new_prev_mix.copy_((logits[:, :4].sigmoid() + hc_pre_eps).unsqueeze(2))
