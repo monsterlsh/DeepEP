@@ -66,6 +66,7 @@ struct GMMAddrInfo {
     bool gmm1AsyncCompletion = false;
     bool prefetchWeightScale = false;
     bool ep8SharedPrefill = false;
+    bool a4TileEvents = false;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。
     uint32_t expertTokenCount = 0U;
 };

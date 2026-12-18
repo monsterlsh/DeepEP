@@ -88,6 +88,15 @@ public:
     __aicore__ inline void Process();
 
 private:
+    void* routedMmad_ = nullptr;
+    __aicore__ inline bool UseEp8A4Pipeline() const
+    {
+        const auto& t = *params_.tilingData;
+        return A4W4 && worldSize_ == 8U && moeExpertPerRank_ == 48U && sharedExpertNum_ == 1U &&
+               t.topoType == TOPO_TYPE_MTE && !t.variableTokenCounts && t.bs > 0U && t.bs <= 1024U &&
+               t.h == 5120U && t.hiddenDim == 4608U && t.topK == 6U &&
+               (a4MteSchedule_ == 0U || a4MteSchedule_ == A4_MTE_SHARED_OVERLAP);
+    }
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
     using DispatchBufferConfig = MegaMoeDispatchBufferConfig;
     using CombineBufferConfig = WaveCombineBufferConfig;
@@ -704,7 +713,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
         timer_.SetSlice(gmm1Cursor.expertIdx, gmm1Cursor.tokenIndexInExpert, waveRowCount);
         RunGmm1A8W8<QuantOutType, QuantOutType, QuantScaleOutType, GMM1_TILE_M, EPILOGUE_TILE_M, GMM1_INTERLEAVED,
                     true>(gmmExecutionConfig_, params_, epilogueOp_, gmm1AddrInfo, gmm1WaveProblemShape,
-                          waveTokenStartIndex, runtimeState, gmm1Cursor.expertIdx, nullptr, isWholeExpert);
+                          waveTokenStartIndex, runtimeState, gmm1Cursor.expertIdx, routedMmad_, isWholeExpert);
         timer_.ClearSlice();
 
         processedMGroupCount += problemMGroupCount;
@@ -783,7 +792,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         if (UseRowCombine()) {
             // The tile consumer and full-row consumer are mutually exclusive.
             RunGmm2A8W8<QuantOutType, QuantScaleOutType, GMM1_TILE_M, false, GMM1_INTERLEAVED, true, false>(
-                gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, nullptr, isWholeExpert,
+                gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, routedMmad_, isWholeExpert,
                 gmm2Cursor.tokenIndexInExpert, &params_);
             if constexpr (g_coreType == AIC) {
                 // Idle AICs already advanced and continued above. Each real producer
@@ -815,7 +824,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             }
         } else {
             RunGmm2A8W8<QuantOutType, QuantScaleOutType, GMM1_TILE_M, false, GMM1_INTERLEAVED, true, true>(
-                gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, nullptr, isWholeExpert,
+                gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, routedMmad_, isWholeExpert,
                 gmm2Cursor.tokenIndexInExpert, &params_, tileSequence);
         }
         timer_.ClearSlice();
@@ -884,6 +893,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     GMMAddrInfo gmm1AddrInfo{};
     GMMAddrInfo gmm2AddrInfo{};
+    gmm2AddrInfo.a4TileEvents = UseEp8A4Pipeline() && !UseRowCombine();
+    if (gmm2AddrInfo.a4TileEvents) A4Gmm2Completion::Init();
     GMMAddrInfo combineAddrInfo{};
     ExpertContext gmm1ExpertContext = CreateExpertContext(commonConfig_);
     ExpertContext gmm2ExpertContext = CreateExpertContext(commonConfig_);
@@ -950,6 +961,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     {
         EndSync<GMM1_INTERLEAVED>(vecSetSyncCom, gmm1PingPongIdx_);
     }
+    if (gmm2AddrInfo.a4TileEvents) A4Gmm2Completion::Drain();
     gmm1PingPongIdx_ = 0;
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
     if constexpr (A4W4 && g_coreType == AIV) {
@@ -993,7 +1005,23 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     // Dispatch、GMM1、SwiGLU、GMM2 与 Combine 使用同一 wave 边界滚动推进。
-    ProcessMoeExpertStages();
+    if constexpr (A4W4 && g_coreType == AIC) {
+        if (UseEp8A4Pipeline()) {
+            // Both FP4 projections share the same L1/L0 slots and event IDs.
+            // Update N/K on each projection and drain once before shared FP8.
+            using Config = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,
+                                             QuantScaleOutType, QuantScaleOutType, false, false,
+                                             GMM1_INTERLEAVED, true>;
+            GmmKernel::BlockMmadContext<typename Config::BlockMmad> routed;
+            routedMmad_ = &routed;
+            ProcessMoeExpertStages();
+            routedMmad_ = nullptr;
+        } else {
+            ProcessMoeExpertStages();
+        }
+    } else {
+        ProcessMoeExpertStages();
+    }
 
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
