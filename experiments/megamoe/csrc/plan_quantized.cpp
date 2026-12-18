@@ -77,9 +77,10 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     }
     if (t.sharedExpertNum > 0U) {
         count += CeilDiv<uint64_t>(t.bs, 256U) * t.sharedExpertNum * MegaMoeImpl::INT_CACHELINE;
-        if (t.topoType == MegaMoeImpl::TOPO_TYPE_MTE && t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4) {
-            count += 4ULL * t.aicNum * MegaMoeImpl::INT_CACHELINE;
-        }
+    }
+    if (MegaMoeCountEpoch::RouteSharedExperts(t) && t.topoType == MegaMoeImpl::TOPO_TYPE_MTE &&
+        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4) {
+        count += 4ULL * t.aicNum * MegaMoeImpl::INT_CACHELINE;
     }
     return count + uint64_t(t.scratchWaveSlots) * MegaMoeImpl::INT_CACHELINE;
 }
@@ -93,7 +94,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     const uint32_t quant_out = AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U);
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto sharedPolicy = MegaMoeImpl::SelectSharedExpertPolicy(
-        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, t.sharedExpertNum, t.bs);
+        t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(t), t.bs);
     const uint32_t route_cores = sharedPolicy.routeAiv1Only ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = MegaMoeImpl::CalcSendMaskExpertCapacity(&t, route_cores);
     const uint32_t accumulator = AlignUp(max_experts * 4U, 32U);
@@ -110,7 +111,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                              int64_t world, int64_t max_tokens, bool is_a8w4, int64_t shared_experts,
-                             const PlatformInfo& p)
+                             const PlatformInfo& p, uint32_t external_shared_experts = 0)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -129,6 +130,7 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.groupedMatmulMode = is_a8w4 ? MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 : MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = MegaMoeImpl::TOPO_TYPE_MTE;
     t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
+    t.externalSharedExperts = static_cast<uint8_t>(external_shared_experts);
     t.combineSyncSlotCountPerExpert = 0;
     t.topkWeightsPrefetch = 0;
     t.maxTilesPerExpert = 0;
@@ -225,11 +227,14 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
            c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, bool peer_put, bool early_reduce,
-           uint32_t wave_groups, uint32_t dispatch_slots)
+           uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
+    TORCH_CHECK(!external_shared_experts || (external_shared_experts <= 8 && shared_experts == 0 && is_a8w4 &&
+                                            !is_a4w4 && backend == "mte" && local_rank < 0),
+                "External shared experts require a routed-only MTE A8W4 kernel");
     is_a4w4_ = is_a4w4;
     const bool flash_plan = is_a8w4 && backend == "mte" && route_weight_before_quant && !variable_token_counts &&
                             local_rank < 0 && topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
@@ -276,7 +281,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
     tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, is_a8w4,
-                         shared_experts, platform_);
+                         shared_experts, platform_, external_shared_experts);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
@@ -286,7 +291,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
             tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put, early_reduce,
-            wave_groups, dispatch_slots);
+            wave_groups, dispatch_slots, external_shared_experts);
         workspace_bytes = is_a4w4 ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }

@@ -34,7 +34,7 @@ uint64_t CalcDispatchRouteIndexAlignSize(Tiling*) { return 4096U; }
 bool FlashCompactPair(const Tiling* t)
 {
     return t->epWorldSize == 64 && t->bs <= 256 && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
-           t->sharedExpertNum == 1;
+           t->sharedExpertNum == 1 && t->topkWeightsPrefetch;
 }
 namespace AscendC {
 using TEventID = uint32_t;
@@ -120,7 +120,7 @@ void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs, uint32_t
     t.sharedExpertNum = shared;
     t.topkWeightsPrefetch = weights;
     t.groupedMatmulMode = fp4 ? GROUPED_MATMUL_MODE_A4W4 : GROUPED_MATMUL_MODE_A8W4;
-    const auto record = MakeMxDispatchRecord(5120, fp4 ? 2 : 1);
+    const auto record = MakeMxDispatchRecord(5120, fp4 ? 2 : 1, weights);
     const uint32_t stride = record.quantTokenScaleAlignBytes;
     t.dispatchBufferConfig = {slots, slots % 2 ? 256 : 512, stride};
     const uint32_t payload = record.payloadBytes;
@@ -163,7 +163,9 @@ void Check(bool fp4, bool shared, bool weights, int slots, uint32_t bs, uint32_t
             auto row = windows[peer] + token * stride;
             std::memset(row, (peer + token) & 255, payload);
             std::memset(row + payload, (token * 7 + peer) & 255, 160);
-            for (int k = 0; k < 6; ++k) reinterpret_cast<int32_t*>(row + payload + 160)[k] = token * 10 + k;
+            if (weights) {
+                for (int k = 0; k < 6; ++k) reinterpret_cast<int32_t*>(row + payload + 160)[k] = token * 10 + k;
+            }
             routes[offset + i] = word ? -1 : id;
             expected.emplace_back(peer, id);
         }
@@ -208,6 +210,7 @@ int main()
             Check(false, true, true, slots, 256, world);
             Check(false, false, true, slots, 1024, world);
             Check(false, true, false, slots, 1024, world);
+            Check(false, true, false, slots, 256, world);
             Check(true, true, true, slots, 1024, world);
             Check(true, false, true, slots, 256, world);
         }

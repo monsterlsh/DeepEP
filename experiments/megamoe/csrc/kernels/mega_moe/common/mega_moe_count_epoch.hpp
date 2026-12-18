@@ -15,6 +15,17 @@ constexpr inline bool DirectPrefillWorld(uint32_t world)
     return world == 8U || world == 16U || world == 32U;
 }
 
+// A rank may compute its BF16 shared branch outside the MTE kernel. That
+// changes local math only. Routing and handshakes must match the group.
+template <class Tiling>
+#if defined(__CCE_AICORE__)
+__host__ __aicore__
+#endif
+constexpr inline uint32_t RouteSharedExperts(const Tiling& t)
+{
+    return t.sharedExpertNum + t.externalSharedExperts;
+}
+
 // Routes published after a local epoch advance use the current counter.
 // Earlier publications predict the next input epoch.
 #if defined(__CCE_AICORE__)

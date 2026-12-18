@@ -155,7 +155,7 @@ HOST_DEVICE bool UsePrefillCountEpoch(const MegaMoeTilingData* t)
 {
     return MegaMoeCountEpoch::DirectPrefillWorld(t->epWorldSize) && t->topoType == TOPO_TYPE_MTE &&
            t->bs <= MegaMoeCountEpoch::PREFILL_MAX_BS &&
-           SelectSharedExpertPolicy(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->sharedExpertNum,
+           SelectSharedExpertPolicy(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(*t),
                                     t->bs).routeAiv1Only;
 }
 

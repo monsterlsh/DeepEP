@@ -297,7 +297,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     worldSize_ = tilingData->epWorldSize;
     moeExpertPerRank_ = tilingData->moeExpertPerRank;
     sharedExpertNum_ = tilingData->sharedExpertNum;
-    inputMode_ = SelectInputPreparationMode(ENABLE_A8W4, sharedExpertNum_, tilingData->bs,
+    inputMode_ = SelectInputPreparationMode(ENABLE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(*tilingData), tilingData->bs,
                                             tilingData->variableTokenCounts != 0U);
     mGroupsPerWave_ = tilingData->mGroupsPerWave;
     gmm2PingPongIdx_ = 0;
@@ -398,7 +398,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     const auto resident = MakeAiv1ResidentUbLayout(
         commonConfig_.tokenHiddenDim, commonConfig_.worldSize, commonConfig_.moeExpertPerRank,
         bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots,
-        A_ELEMS_PER_BYTE);
+        A_ELEMS_PER_BYTE, params_.tilingData->topkWeightsPrefetch != 0);
     uint32_t cumsumInfoTensorAddr = static_cast<uint32_t>(resident.dispatchBase);
     scratch.cumsumInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, cumsumInfoTensorAddr, cumsumInfoTensorSize / sizeof(int32_t));

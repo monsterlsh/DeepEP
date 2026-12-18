@@ -121,8 +121,12 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
 
 HOST_DEVICE bool IsFlashCountShape(const MegaMoeOptimizedTilingData* t)
 {
-    return t->topoType == TOPO_TYPE_MTE && t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
-           t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&
+    // Only the pre-quant weighting contract requires optimized MTE on every
+    // rank. Otherwise a peer with legacy weights still uses rail / direct.
+    return t->topkWeightsPrefetch != 0 && t->topoType == TOPO_TYPE_MTE && t->epWorldSize == 64U &&
+           t->aicNum == 32U && t->blockAivNum == 64U &&
+           t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U &&
+           MegaMoeCountEpoch::RouteSharedExperts(*t) == 1U &&
            (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U &&
            t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
 }
@@ -140,7 +144,7 @@ HOST_DEVICE bool UsePrefillCountEpoch(const MegaMoeOptimizedTilingData* t)
     if (FlashDenseCounts(t)) return true;
     return MegaMoeCountEpoch::DirectPrefillWorld(t->epWorldSize) && t->topoType == TOPO_TYPE_MTE &&
            t->bs <= MegaMoeCountEpoch::PREFILL_MAX_BS &&
-           SelectInputPreparationMode(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->sharedExpertNum,
+           SelectInputPreparationMode(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(*t),
                                       t->bs, t->variableTokenCounts != 0U) == InputPreparationMode::Aiv1RouteOverlap;
 }
 
@@ -162,9 +166,9 @@ HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData
 }
 
 // 对称窗口中的行步长必须与 Dispatch 拷贝槽一致。
-HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte)
+HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte, bool withWeights = true)
 {
-    return MakeMxDispatchRecord(static_cast<uint32_t>(h), elemsPerByte).quantTokenScaleAlignBytes;
+    return MakeMxDispatchRecord(static_cast<uint32_t>(h), elemsPerByte, withWeights).quantTokenScaleAlignBytes;
 }
 
 // Combine 回传一行 BF16，不附带量化 scale。
@@ -239,7 +243,8 @@ struct PeermemInfo {
         }
         offset += CalcRailTopkIdsRecvSize(tilingData);
 
-        int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte);
+        const int64_t tokenScaleBytes =
+            CalcQuantTokenScaleBytes(tilingData->h, elemsPerByte, tilingData->topkWeightsPrefetch != 0);
         {
             quantTokenScalePtr = base + offset;
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,

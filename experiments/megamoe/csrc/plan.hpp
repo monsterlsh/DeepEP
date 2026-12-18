@@ -41,7 +41,7 @@ public:
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
          int64_t shared_intermediate = 0, bool is_a4w4 = false, bool peer_put = false, bool early_reduce = false,
-         uint32_t wave_groups = 0, uint32_t dispatch_slots = 0);
+         uint32_t wave_groups = 0, uint32_t dispatch_slots = 0, uint32_t external_shared_experts = 0);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(

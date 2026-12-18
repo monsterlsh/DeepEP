@@ -18,7 +18,7 @@ __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHidd
 {
     static_assert(sizeof(ActivationType) == 1 && sizeof(QuantScaleOutType) == 1);
     static_assert(AElemsPerByte == 1U || AElemsPerByte == 2U);
-    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte);
+    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte, params.tilingData->topkWeightsPrefetch != 0);
 }
 
 template <typename ActivationType>

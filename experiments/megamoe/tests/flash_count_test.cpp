@@ -24,6 +24,7 @@ T Shape(uint32_t experts, uint32_t bs)
     t.hiddenDim = 2 * 2304;
     t.topK = 6;
     t.sharedExpertNum = 1;
+    t.topkWeightsPrefetch = 1;
     t.groupedMatmulMode = opt::GROUPED_MATMUL_MODE_A8W4;
     t.topoType = opt::TOPO_TYPE_MTE;
     return t;
@@ -60,6 +61,35 @@ void CheckFlashPolicy(uint32_t experts)
         fallback(other);
         other.sharedExpertNum = 0;
         fallback(other);
+    }
+}
+
+void CheckCompatibleRanks(uint32_t n)
+{
+    static_assert(sizeof(MegaMoeTilingData) == 224 && sizeof(MegaMoeOptimizedTilingData) == 224);
+    for (uint32_t bs : {1U, 256U, 257U, 512U, 1024U, 1025U}) {
+        auto optRank = Shape<MegaMoeOptimizedTilingData>(n, bs);
+        auto legacyRank = Shape<MegaMoeTilingData>(n, bs);
+        optRank.topkWeightsPrefetch = legacyRank.topkWeightsPrefetch = 0;
+        assert(!opt::FlashCompactPair(&optRank) && !opt::FlashDenseCounts(&optRank));
+        assert(opt::UseDecodeRailRouting(&optRank) == legacy::UseDecodeRailRouting(&legacyRank));
+        assert(opt::UsePrefillCountEpoch(&optRank) == legacy::UsePrefillCountEpoch(&legacyRank));
+        assert(opt::CalcQuantTokenScaleBytes(5120, 1, false) ==
+               legacy::CalcQuantTokenScaleBytes(5120, 1, 6, false));
+        // Shared BF16 may be evaluated in Torch on one rank and in-kernel on another.
+        auto external = optRank;
+        external.externalSharedExperts = 1;
+        external.sharedExpertNum = 0;
+        for (uint32_t world : {8U, 16U, 32U, 64U}) {
+            optRank.epWorldSize = external.epWorldSize = legacyRank.epWorldSize = world;
+            optRank.moeExpertPerRank = external.moeExpertPerRank = legacyRank.moeExpertPerRank = 64U * n / world;
+            optRank.topkWeightsPrefetch = external.topkWeightsPrefetch = 0;
+            assert(opt::UsePrefillCountEpoch(&external) == legacy::UsePrefillCountEpoch(&legacyRank));
+            optRank.topkWeightsPrefetch = external.topkWeightsPrefetch = 1;
+            assert(opt::UsePrefillCountEpoch(&external) == opt::UsePrefillCountEpoch(&optRank));
+            assert(opt::FlashCompactPair(&external) == opt::FlashCompactPair(&optRank));
+            assert(opt::FlashDenseCounts(&external) == opt::FlashDenseCounts(&optRank));
+        }
     }
 }
 
@@ -181,6 +211,7 @@ void CheckReuse(uint32_t experts)
 {
     auto t = Shape<MegaMoeOptimizedTilingData>(experts, 257);
     auto old = Shape<MegaMoeTilingData>(experts, 257);
+    t.topkWeightsPrefetch = old.topkWeightsPrefetch = 0;
     const auto capacity = t.numMaxTokensPerRank;
     const auto bytes = opt::CalcPeermemLeastSize({capacity, 6, 5120, experts, 64, 2, 1});
     const auto legacyBytes = legacy::CalcPeermemLeastSize(
@@ -191,7 +222,11 @@ void CheckReuse(uint32_t experts)
     assert(!prefill.railTopkIdsRecvPtr && !oldPrefill.railTopkIdsRecvPtr);
     assert(prefill.quantTokenScalePtr == oldPrefill.quantTokenScalePtr);
     const auto combineBytes = capacity * 6U * 5120U * 2U;
-    assert(prefill.combineSendPtr + combineBytes == buffer.data() + bytes);
+    assert(prefill.combineSendPtr == oldPrefill.combineSendPtr);
+    auto weighted = t;
+    weighted.topkWeightsPrefetch = 1;
+    const opt::PeermemInfo flash(buffer.data(), &weighted);
+    assert(flash.combineSendPtr + combineBytes == buffer.data() + bytes);
     assert(oldPrefill.combineSendPtr + combineBytes == buffer.data() + legacyBytes);
 
     // A valid FP8 payload can look like six current-epoch zero counts for
@@ -233,6 +268,7 @@ int main()
     }
     for (uint32_t experts : {6U, 7U}) {
         CheckFlashPolicy(experts);
+        CheckCompatibleRanks(experts);
         CheckReuse(experts);
     }
 }

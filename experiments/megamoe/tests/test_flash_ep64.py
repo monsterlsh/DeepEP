@@ -204,3 +204,29 @@ template<class T> constexpr T CeilAlign(T a, T b) { return CeilDiv(a, b) * b; }
         timeout=90,
     )
     subprocess.run([str(output)], check=True, timeout=30)
+
+
+def test_bf16_shared_fallback_retains_group_routing(backend, monkeypatch):
+    class Group(backend.dist.ProcessGroup):
+        def size(self):
+            return 64
+
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(backend.dist, "all_gather_object", lambda dst, val, **kw: dst.__setitem__(slice(None), [val] * 64))
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    plans = []
+
+    class Plan(backend.ext.Plan):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args)
+            plans.append((args[7], kwargs.get("external_shared_experts", 0)))
+
+    monkeypatch.setattr(backend.ext, "Plan", Plan)
+    buf = api.SymmBuffer(Group(), 384, 512, 6, 5120, 2304, num_shared_experts=1)
+    try:
+        buf.prepare(512)
+        buf._prepare(512, call_backend="mte", force_s0_mte=True)
+        buf.prepare(512)
+        assert plans == [(1, 0), (0, 1)]
+    finally:
+        buf.destroy()

@@ -26,7 +26,8 @@ namespace optimized = MegaMoeOptimizedImpl;
 
 uint32_t DispatchCopyBytes(const MegaMoeOptimizedTilingData& t)
 {
-    return optimized::MakeMxDispatchRecord(t.h, t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A4W4 ? 2U : 1U).quantTokenScaleAlignBytes;
+    const uint32_t packing = t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A4W4 ? 2U : 1U;
+    return optimized::MakeMxDispatchRecord(t.h, packing, t.topkWeightsPrefetch != 0).quantTokenScaleAlignBytes;
 }
 
 void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, uint32_t ub)
@@ -39,7 +40,7 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto input_mode =
         optimized::SelectInputPreparationMode(t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4,
-                                              t.sharedExpertNum, t.bs, t.variableTokenCounts != 0U);
+                                              MegaMoeCountEpoch::RouteSharedExperts(t), t.bs, t.variableTokenCounts != 0U);
     const uint32_t route_cores =
         input_mode == optimized::InputPreparationMode::Aiv1RouteOverlap ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = optimized::CalcSendMaskExpertCapacity(&t, route_cores);
@@ -63,7 +64,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4,
                                 bool peer_put, bool early_reduce,
-                                uint32_t wave_groups, uint32_t dispatch_slots)
+                                uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -84,6 +85,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                           is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
+    t.externalSharedExperts = static_cast<uint8_t>(external_shared_experts);
     t.earlyReduce = early_reduce ? 1U : 0U;
     t.peerPutMode = peer_put ? 1U : 0U;
     t.topkWeightsPrefetch = route_weight_before_quant ? 1 : 0;
@@ -103,7 +105,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         t, DispatchCopyBytes(t), platform.ub);
     if (is_a8w4 && !is_a4w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
-                                   optimized::Aiv1AsyncEvents::CombineSlots, 1U);
+                                   optimized::Aiv1AsyncEvents::CombineSlots, 1U, route_weight_before_quant);
     }
     // Only shrink the fitted prefetch ring. Each owner still has at least
     // two hardware event slots, and host and device use identical strides.

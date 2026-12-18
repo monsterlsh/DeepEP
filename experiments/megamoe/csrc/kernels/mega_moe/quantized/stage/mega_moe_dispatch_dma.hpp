@@ -73,7 +73,7 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
         t->dispatchBufferConfig.bufferCount >= 2 &&
         t->dispatchBufferConfig.bufferCount <= static_cast<int32_t>(Aiv1AsyncEvents::DispatchSlots) &&
         quantProcessConfig.quantTokenAlignBytes == payload && quantProcessConfig.quantScaleAlignBytes == 160U &&
-        quantProcessConfig.quantTokenScaleAlignBytes == payload + 160U + 32U &&
+        quantProcessConfig.quantTokenScaleAlignBytes == payload + 160U + (t->topkWeightsPrefetch ? 32U : 0U) &&
         t->dispatchBufferConfig.copyBufferBytes == quantProcessConfig.quantTokenScaleAlignBytes;
     return {.maxOutputSize = params.tilingData->maxOutputSize,
             .bufferConfig = params.tilingData->dispatchBufferConfig,

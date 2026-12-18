@@ -30,7 +30,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4 = false,
                                 bool peer_put = false, bool early_reduce = false,
-                                uint32_t wave_groups = 0, uint32_t dispatch_slots = 0);
+                                uint32_t wave_groups = 0, uint32_t dispatch_slots = 0, uint32_t external_shared_experts = 0);
 int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                             bool is_a4w4 = false, bool early_reduce = false);
 

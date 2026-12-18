@@ -244,7 +244,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     worldSize_ = tilingData->epWorldSize;
     moeExpertPerRank_ = tilingData->moeExpertPerRank;
     sharedExpertNum_ = tilingData->sharedExpertNum;
-    sharedPolicy_ = SelectSharedExpertPolicy(ENABLE_A8W4, sharedExpertNum_, tilingData->bs);
+    sharedPolicy_ = SelectSharedExpertPolicy(ENABLE_A8W4, MegaMoeCountEpoch::RouteSharedExperts(*tilingData), tilingData->bs);
     decodeInputReady_ = UseDecodeInputReady(ENABLE_A8W4, tilingData->bs);
     mGroupsPerWave_ = tilingData->mGroupsPerWave;
     gmm2PingPongIdx_ = 0;

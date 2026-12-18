@@ -14,7 +14,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 9;
+    module.attr("api_protocol") = 10;
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),
@@ -40,14 +40,15 @@ PYBIND11_MODULE(_C, module)
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
-                      c10::optional<torch::Tensor>, int64_t, bool, bool, bool, uint32_t, uint32_t>(),
+                      c10::optional<torch::Tensor>, int64_t, bool, bool, bool, uint32_t, uint32_t, uint32_t>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),
              py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false, py::arg("peer_put") = false,
-             py::arg("early_reduce") = false, py::arg("wave_groups") = 0, py::arg("dispatch_slots") = 0)
+             py::arg("early_reduce") = false, py::arg("wave_groups") = 0, py::arg("dispatch_slots") = 0,
+             py::arg("external_shared_experts") = 0)
         .def_property_readonly("flash_schedule", &Plan::flash_schedule)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),

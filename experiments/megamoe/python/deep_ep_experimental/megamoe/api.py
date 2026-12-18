@@ -33,7 +33,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 9:
+    if getattr(extension, "api_protocol", None) != 10:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -600,6 +600,9 @@ class SymmBuffer:
                     extra_kwargs["shared_intermediate"] = shared_intermediate
             if call_backend == "mte" and self._mte_context is not None:
                 extra_kwargs["context_hint"] = self._mte_context
+            if force_s0_mte:
+                # Match the group's input protocol even when BF16 shared math runs in Torch.
+                extra_kwargs["external_shared_experts"] = self.num_shared_experts
             effective_shared = 0 if force_s0_mte else self.num_shared_experts
             plan = ext.Plan(
                 self.x[:bs],
