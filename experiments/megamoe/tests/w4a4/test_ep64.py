@@ -130,6 +130,9 @@ def check_manifest(manifest, config, mode, rank, bs, *, multi_bs=False):
 
 
 def check_accuracy(reports, bs, hidden, routed):
+    # Older archives have only rank-level metrics. Never mix the two schemas.
+    token_fields = {"max_token_relative_rmse", "token_relative_rmse_limit", "token_rmse_atol", "worst_token_index"}
+    has_tokens = any(token_fields.intersection(r) for r in reports)
     assert sorted(r["rank"] for r in reports) == list(range(EP))
     for row in reports:
         assert row["numerical_contract"] == f"deepgemm_{routed}_pre_quant_v1"
@@ -139,6 +142,11 @@ def check_accuracy(reports, bs, hidden, routed):
         assert (row["diff_thd"], row["pct_thd"], row["max_diff"]) == (0.01, 0.05, 0.1)
         assert row["passed"] is True and row["finite"] is True
         assert 0 <= row["relative_rmse"] <= row["relative_rmse_limit"] == 0.02
+        if has_tokens:
+            assert token_fields <= row.keys()
+            assert 0 <= row["max_token_relative_rmse"] <= row["token_relative_rmse_limit"] == 0.02
+            assert row["token_rmse_atol"] == 2.0**-14
+            assert type(row["worst_token_index"]) is int and 0 <= row["worst_token_index"] < bs
         assert row["counts_equal"] is True and row["cumulative_counts_equal"] is True
         assert 0 <= row["bad_elements"] <= 0.05 * row["elements"]
         assert 0 <= row["max_mixed_error"] <= 0.1
@@ -233,6 +241,10 @@ def test_reject_missing_ranks_sampled_tokens_and_incorrect_counts():
             max_mixed_error=0,
             relative_rmse=0.02,
             relative_rmse_limit=0.02,
+            max_token_relative_rmse=0.019,
+            token_relative_rmse_limit=0.02,
+            token_rmse_atol=2.0**-14,
+            worst_token_index=31,
             diff_thd=0.01,
             pct_thd=0.05,
             max_diff=0.1,
@@ -257,6 +269,10 @@ def test_reject_missing_ranks_sampled_tokens_and_incorrect_counts():
         dict(max_mixed_error=0.101),
         dict(relative_rmse=0.021),
         dict(relative_rmse_limit=0.5),
+        dict(max_token_relative_rmse=0.3),
+        dict(token_relative_rmse_limit=0.3),
+        dict(token_rmse_atol=0.01),
+        dict(worst_token_index=32),
     ):
         with pytest.raises(AssertionError):
             check_accuracy([*reports[:-1], {**reports[-1], **change}], 32, 5120, "a4w4")
