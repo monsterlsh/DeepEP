@@ -15,8 +15,10 @@ from .performance import aligned_forward, alignment_config, collect_profile, sum
 
 
 NUMERICS = ("legacy", "deepgemm-a8w4", "deepgemm-a4w4")
-# Initial per-rank acceptance threshold, pending full EP64 NPU calibration.
+# Initial rank and token thresholds, pending full EP64 NPU calibration.
 DEEPGEMM_RELATIVE_RMSE_LIMIT = 0.02
+# Reuse the absolute floor in golden.compare for near-zero token rows.
+DEEPGEMM_TOKEN_RMSE_ATOL = 2.0**-14
 
 
 def numerical_settings(config):
@@ -115,6 +117,21 @@ def inputs(config, rank, bs, routing="balanced", *, world):
     return x, ids.astype(np.int32), weights
 
 
+def _worst_token_error(actual, expected, selected):
+    """Return the worst checked token using its original index within the rank."""
+    import numpy as np
+
+    def rms(rows):
+        return np.sqrt(np.einsum("ij,ij->i", rows, rows, dtype=np.float64) / rows.shape[1])
+
+    # A token fails only when its RMSE exceeds both the absolute floor and
+    # the relative tolerance times its reference RMS. Keep the rank test intact.
+    floor = DEEPGEMM_TOKEN_RMSE_ATOL / DEEPGEMM_RELATIVE_RMSE_LIMIT
+    errors = rms(np.subtract(actual, expected, dtype=np.float64)) / np.maximum(rms(expected), floor)
+    worst = int(np.argmax(errors))
+    return int(selected[worst]), float(errors[worst])
+
+
 def accuracy(
     config,
     rank,
@@ -139,15 +156,33 @@ def accuracy(
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
     report.update(error_metrics(actual, expected))
-    # With a shared expert, omitting every routed contribution can still leave
-    # all absolute differences below 0.01, even with correct receive counts.
+    # Shared-only rows can pass the mixed check with correct receive counts.
+    # A single missing routed row can also be diluted by the rest of the rank.
     if spec["route_weight_before_quant"]:
-        report["relative_rmse_limit"] = DEEPGEMM_RELATIVE_RMSE_LIMIT
+        if report["finite"]:
+            token, token_error = _worst_token_error(actual, expected, selected)
+        else:
+            token, token_error = int(selected[np.argmax(~np.isfinite(actual).all(axis=1))]), None
+        report.update(
+            relative_rmse_limit=DEEPGEMM_RELATIVE_RMSE_LIMIT,
+            token_relative_rmse_limit=DEEPGEMM_RELATIVE_RMSE_LIMIT,
+            token_rmse_atol=DEEPGEMM_TOKEN_RMSE_ATOL,
+            max_token_relative_rmse=token_error,
+            worst_token_index=token,
+        )
         if report["finite"] and report["relative_rmse"] > DEEPGEMM_RELATIVE_RMSE_LIMIT:
             report.update(
                 passed=False,
                 reason=(
                     f"relative RMSE {report['relative_rmse']:.4%} exceeds initial "
+                    f"DeepGEMM threshold {DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}"
+                ),
+            )
+        elif token_error is not None and token_error > DEEPGEMM_RELATIVE_RMSE_LIMIT:
+            report.update(
+                passed=False,
+                reason=(
+                    f"token {token} relative RMSE {token_error:.4%} exceeds initial "
                     f"DeepGEMM threshold {DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}"
                 ),
             )
@@ -480,8 +515,12 @@ def run(args, config, group):
             if rank == 0 and numerics["route_weight_before_quant"]:
                 errors = [r["relative_rmse"] for r in reports if r["finite"]]
                 worst = f"{max(errors):.4%}" if len(errors) == world else "non-finite"
+                row = max(reports, key=lambda r: r["max_token_relative_rmse"] if r["finite"] else float("inf"))
+                token_error = f"{row['max_token_relative_rmse']:.4%}" if row["finite"] else "non-finite"
                 print(
                     f"[ACCURACY] BS={bs} max_relative_rmse={worst} "
+                    f"max_token_relative_rmse={token_error} rank={row['rank']} token={row['worst_token_index']} "
+                    f"token_rmse_atol={DEEPGEMM_TOKEN_RMSE_ATOL:g} "
                     f"initial_limit={DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}",
                     flush=True,
                 )

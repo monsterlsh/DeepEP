@@ -81,11 +81,12 @@ def test_a4w4_contiguous_nchw_scale_upload(backend, monkeypatch, shared):
 
 @pytest.mark.parametrize("preset", ["deepgemm-a4w4", "deepgemm-a8w4"])
 def test_missing_routed_output_fails_even_with_correct_counts(tmp_path, monkeypatch, preset):
-    config = benchmark.load_config(config_path(EXPERTS[0]), "32", numerics=preset)
-    # Preserve EP, top-k, seeds and all BS=32 tokens. Smaller dense matrices keep
-    # the regression cheap and exhibit the same absolute-error blind spot.
+    # Enough rows to hide one omitted routed output in a rank average. Smaller
+    # dense matrices keep the test cheap while preserving EP, top-k and seeds.
+    bs = 512
+    config = benchmark.load_config(config_path(EXPERTS[0]), str(bs), numerics=preset)
     config["model"].update(hidden=320, intermediate_hidden=320)
-    spec = golden.prepare(config, EP, 32, [0], tmp_path, input_kind="fp8", routing="skewed", workers=1)
+    spec = golden.prepare(config, EP, bs, [0], tmp_path, input_kind="fp8", routing="skewed", workers=1)
     expected, counts, _ = golden.load(tmp_path, spec, 0)
     original = reference.expert_forward
 
@@ -103,17 +104,58 @@ def test_missing_routed_output_fails_even_with_correct_counts(tmp_path, monkeypa
 
     def check(values):
         return benchmark.accuracy(
-            config, 0, EP, 32, Tensor(values, "float32"), Tensor(recv, "int32"), 0, "skewed",
+            config, 0, EP, bs, Tensor(values, "float32"), Tensor(recv, "int32"), 0, "skewed",
             Tensor(7 + 2 * recv, "int32"),
             group=SimpleNamespace(all_gather=lambda report, stage: [report]),
             golden_dir=tmp_path, input_kind="fp8",
         )[0]
 
-    assert check(expected)["passed"]
+    clean = check(expected)
+    assert clean["passed"] and clean["max_token_relative_rmse"] == 0
+    single = expected.copy()
+    single[0] = wrong[0]
+    report = check(single)
+    assert report["counts_equal"] and report["cumulative_counts_equal"]
+    assert report["bad_elements"] == 0 and report["relative_rmse"] < report["relative_rmse_limit"]
+    assert report["max_token_relative_rmse"] > report["token_relative_rmse_limit"] == 0.02
+    assert report["worst_token_index"] == 0
+    assert not report["passed"] and "token 0" in report["reason"]
     report = check(wrong)
     assert report["counts_equal"] and report["cumulative_counts_equal"]
     assert report["relative_rmse"] > 0.2 > report["relative_rmse_limit"] == 0.02
     assert not report["passed"] and "relative RMSE" in report["reason"]
+
+
+def test_sampled_token_error_preserves_indices_and_tolerates_near_zero_noise(tmp_path, monkeypatch):
+    config = benchmark.load_config(config_path(EXPERTS[0]), "17")
+    spec = golden.contract(config, EP, 17, "fp8", "balanced", 3)
+    selected = golden.token_indices(17, 3)
+    values = np.full((17, config["model"]["hidden"]), 0.01, dtype=np.float32)
+    values[8] = 0
+    counts = np.zeros(EXPERTS[0] // EP, dtype=np.int64)
+    golden.save(tmp_path, spec, 0, values[selected], counts, selected)
+    monkeypatch.setattr(Tensor, "numpy", lambda self: self.data, raising=False)
+    monkeypatch.setattr(Tensor, "float", lambda self: self, raising=False)
+
+    def check(delta):
+        values[8] = delta
+        return benchmark.accuracy(
+            config, 0, EP, 17, Tensor(values, "float32"), Tensor(counts, "int32"), 3,
+            group=SimpleNamespace(all_gather=lambda report, stage: [report]),
+            golden_dir=tmp_path, input_kind="fp8",
+        )[0]
+
+    values[1] = 1  # Not sampled.
+    report = check(2.0**-15)
+    assert report["passed"] and report["token_rmse_atol"] == 2.0**-14
+    assert report["max_token_relative_rmse"] == pytest.approx(0.01)
+    assert report["worst_token_index"] == 8
+    report = check(2.0**-13)
+    assert not report["passed"] and report["relative_rmse"] < 0.02
+    assert report["worst_token_index"] == 8 and "token 8" in report["reason"]
+    report = check(np.nan)
+    assert not report["finite"] and not report["passed"]
+    assert report["worst_token_index"] == 8 and report["max_token_relative_rmse"] is None
 
 
 @pytest.mark.parametrize(
