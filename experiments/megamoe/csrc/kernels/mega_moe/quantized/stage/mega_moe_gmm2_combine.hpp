@@ -428,9 +428,11 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
                      : (TokenCombine ? OptimizedAscendTimer::AIC_GMM2_ISSUE : OptimizedAscendTimer::AIC_GMM2),
             mLoc, nLoc, Get<M_VALUE>(actualShape), config.tileN);
 
+        const bool deferInput = TokenCombine && gmmAddrInfo.prefetchWeightScale;
+        const bool firstTile = mLoc / L1_TILE_M_256 != lastWaveWaited;
         if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
-            if (waveIdx != lastWaveWaited) {
+            if (firstTile && !deferInput) {
                 WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
                 lastWaveWaited = waveIdx;
             }
@@ -442,7 +444,15 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
             // Both halves of the short-M FIX output must wait before touching the single UB tile.
             SharedGmm2AivCompletion::WaitProducerSlot();
         }
-        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        if (deferInput) {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                [&]() __aicore__ {
+                    if (firstTile) WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                });
+            lastWaveWaited = mLoc / L1_TILE_M_256;
+        } else {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        }
         if constexpr (AivWriteback) {
             SharedGmm2AivCompletion::PublishProducerSlot();
         } else if constexpr (NotifyCombineTileReady && !IsShared) {

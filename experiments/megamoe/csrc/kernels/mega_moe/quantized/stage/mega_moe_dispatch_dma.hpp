@@ -102,10 +102,12 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
 __aicore__ inline bool UsePackedDispatchRoute(const Params& params)
 {
     const auto* t = params.tilingData;
-    return t->topkWeightsPrefetch != 0U && t->topK == 6U && t->epWorldSize == 64U &&
+    const bool flash = (t->epWorldSize == 64U && (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U)) ||
+                       (t->epWorldSize == 8U && t->moeExpertPerRank == 48U);
+    return flash && t->topkWeightsPrefetch != 0U && t->topK == 6U &&
         t->h == 5120U && t->hiddenDim == 4608U && t->sharedExpertNum == 1U &&
         t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && t->variableTokenCounts == 0U &&
-        t->bs > 0U && t->bs <= 1024U && (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U);
+        t->bs > 0U && t->bs <= 1024U;
 }
 
 // A source publishes every route in its segment before this reader runs.

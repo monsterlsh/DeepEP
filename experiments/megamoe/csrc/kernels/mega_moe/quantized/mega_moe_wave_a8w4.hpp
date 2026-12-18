@@ -139,7 +139,21 @@ private:
         Activation,
         Combine,
     };
+    using MegaMoeBase::ep8Prefill_;
+    bool uniform128_ = false;
+    bool ep8Dispatch_ = false;
     DispatchAsyncState dispatchAsync_{};
+    __aicore__ inline void PublishDispatch(uint64_t waveId)
+    {
+        timer_.SetWave(static_cast<int64_t>(waveId));
+        timer_.SetSlice(dispatchAsync_.expertIdx, dispatchAsync_.completed.localExpertRowBegin,
+                        dispatchAsync_.completed.localExpertRowEnd - dispatchAsync_.completed.localExpertRowBegin);
+        const int boundary = timer_.BeginBoundary(OptimizedAscendTimer::AIV_DISPATCH_SYNC);
+        RetireDispatchReady<GMM1_TILE_M>(syncWorkspaceLayout_, params_, dispatchAsync_);
+        timer_.EndBoundary(OptimizedAscendTimer::AIV_DISPATCH_SYNC, boundary);
+        timer_.ClearSlice();
+    }
+
     uint32_t combineRowSequence_ = 0U;
     // Reserve two positions of the first four-group wave on all
     // cursors. This only changes the split point, never the row origin,
@@ -205,8 +219,15 @@ private:
     // same capped expert ends as the GM count table consumed by AIC/AIV0.
     __aicore__ inline ExpertTokenRange PlanAivRange(uint32_t capacity, uint32_t& used, ExpertTokenPosition pos)
     {
-        if (computeReplay_ || commonConfig_.tokenNum > 256U || commonConfig_.worldSize != 64U || commonConfig_.tokenHiddenDim != 5120U ||
-            (commonConfig_.moeExpertPerRank != 6U && commonConfig_.moeExpertPerRank != 7U)) {
+        if (uniform128_) {
+            auto end = pos;
+            ++used;
+            ++end.expertIdx;
+            end.globalTokenIndex += 128U;
+            return {pos, end};
+        }
+        if (!ep8Dispatch_ && (computeReplay_ || commonConfig_.tokenNum > 256U || commonConfig_.worldSize != 64U || commonConfig_.tokenHiddenDim != 5120U ||
+            (commonConfig_.moeExpertPerRank != 6U && commonConfig_.moeExpertPerRank != 7U))) {
             return PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
                 params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank,
                 capacity, used, pos);
@@ -302,6 +323,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
         gmmAddrInfo, expertContext, slice.rowStartInExpert, gmm1TilesPerMGroup);
     gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
     gmmAddrInfo.gmm1AsyncCompletion = ASYNC_GMM1;
+    gmmAddrInfo.prefetchWeightScale = ep8Prefill_ && FuseGateUp;
     if (computeReplay_) {
         // 输入已在 priming 中完成；本次没有 Dispatch producer，不能等待其被清零的 flag。
         gmmAddrInfo.dispatchToGmm1Flag = nullptr;
@@ -333,13 +355,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
     ExpertTokenPosition& position, uint32_t& waveMGroupCount, uint64_t waveId, bool stridedSmall)
 {
     if (dispatchAsync_.pending) {
-        timer_.SetWave(static_cast<int64_t>(waveId));
-        timer_.SetSlice(dispatchAsync_.expertIdx, dispatchAsync_.completed.localExpertRowBegin,
-                        dispatchAsync_.completed.localExpertRowEnd - dispatchAsync_.completed.localExpertRowBegin);
-        const int boundary = timer_.BeginBoundary(OptimizedAscendTimer::AIV_DISPATCH_SYNC);
-        RetireDispatchReady<GMM1_TILE_M>(syncWorkspaceLayout_, params_, dispatchAsync_);
-        timer_.EndBoundary(OptimizedAscendTimer::AIV_DISPATCH_SYNC, boundary);
-        timer_.ClearSlice();
+        PublishDispatch(waveId);
         return;
     }
     // Publish the leading M tile as soon as its own stores complete, while retaining
@@ -393,7 +409,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
             DispatchStridedSmallExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M>(
                 tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
                 g_winRankAddr_, tokenDispatchScratch_, slice, dispatchAsync_);
-        } else if (commonConfig_.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS ||
+        } else if (ep8Dispatch_ || commonConfig_.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS ||
                    (commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
                     commonConfig_.tokenNum <= 1024U && params_.tilingData->topK == 6U)) {
             DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, false>(
@@ -674,9 +690,19 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // 一次初始化、逐块消费/归还，最后统一消费末个credit。初始化也覆盖零激活路径。
     Aiv1ActivationUb::Init();
     uint64_t dispatchWave = 0U;
+    // Retire each leading MTE3 transfer before a potentially blocking FIX consumer.
+    if (ep8Dispatch_) {
+        while (dispatch.expertIdx < commonConfig_.moeExpertPerRank && dispatchGroups < mGroupsPerWave_) {
+            DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+            if (dispatchAsync_.pending) PublishDispatch(dispatchWave);
+        }
+    }
     bool preferCombine = false;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank || hasCompletion) {
+        if (ep8Dispatch_ && dispatchAsync_.pending) {
+            PublishDispatch(dispatchWave);
+        }
         bool progressed = RetireActivation();
         if (progressed && shared.nextRoutedCompletionCoversShared) {
             this->PublishSharedStore(shared);
@@ -715,11 +741,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             progressed = true;
         }
         const bool hasDispatch = dispatchAsync_.pending || dispatch.expertIdx < commonConfig_.moeExpertPerRank;
-        if (hasCombine && (preferCombine || !hasDispatch) && TryRunReadyCombine(combine)) {
+        const bool combined = hasCombine && (preferCombine || !hasDispatch) && TryRunReadyCombine(combine);
+        if (combined) {
             hasCombine = NextAivSlice(combine, AivTaskKind::Combine);
             preferCombine = false;
             progressed = true;
-        } else if (hasDispatch) {
+        }
+        if (hasDispatch && (ep8Dispatch_ || !combined)) {
             if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
                 dispatchGroups = 0U;
                 ++dispatchWave;
@@ -767,7 +795,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
             expertIdx != waveBeginPosition.expertIdx || waveBeginPosition.tokenIndexInExpert == 0U;
         // WAVE 从专家起点开始时，准备该专家的 GMM2 状态；跨 WAVE slice 沿用已有状态。
         if (startsAtExpertBoundary) {
-            this->PrepareGmmExpertContext(gmm2ExpertContext, expertIdx);
+            if (uniform128_) UpdateExpertContext(gmm2ExpertContext, expertIdx, 128U);
+            else this->PrepareGmmExpertContext(gmm2ExpertContext, expertIdx);
         }
         const uint32_t expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(gmm2ExpertContext.problemShape));
         const ExpertSlice original =
@@ -823,12 +852,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     uint32_t groupsMod32 = 0U;
     if (!computeReplay_) {
         const int32_t produced = PrepareMoeExpertTokenCountTable<false, true, GMM1_TILE_M>(
-            commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+            commonConfig_, countWorkspace_, params_, tokenDispatchScratch_, ep8Prefill_);
         // Only AIV1 can return a nonzero publication. All external readers
         // still wait for the matching local table before using GM counts.
         const int32_t readyState = produced != 0 ? produced : WaitForMoeExpertTokenCountReady(
             params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
-        groupsMod32 = static_cast<uint32_t>(readyState) >> 2U;
+        uniform128_ = ep8Prefill_ && (readyState & EP8_UNIFORM_128) != 0;
+        groupsMod32 = (static_cast<uint32_t>(readyState) >> 2U) & 31U;
         if (readyState == 1) {
             // 本rank无routed任务，不创建空wave和三个逐专家游标。
             // shared与跨卡输出握手仍必须执行；不能直接返回整个kernel。
@@ -846,6 +876,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
     }
     AssignRoutedOrigins(groupsMod32);
+    if (ep8Prefill_) {
+        // 4 x 18 shared tasks leave 8 owners ahead. 48 x 18 routed tasks fill complete rounds.
+        firstG1_ = 8U;
+        firstG2_ = firstG1_;
+    }
 #if ACLSHMEM_UDMA_SUPPORTED
     if constexpr (g_coreType == AIV) {
         // Both siblings follow the same nonempty local table. In this
@@ -871,7 +906,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunNext
     uint32_t& startBlockIdx, int32_t& readySequence, uint64_t waveId)
 {
     if (wave.end.tokenIndexInExpert == 0U) {
-        this->PrepareGmmExpertContext(gmm1ExpertContext, wave.end.expertIdx);
+        if (uniform128_) UpdateExpertContext(gmm1ExpertContext, wave.end.expertIdx, 128U);
+        else this->PrepareGmmExpertContext(gmm1ExpertContext, wave.end.expertIdx);
     }
     const uint32_t expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(gmm1ExpertContext.problemShape));
     const ExpertSlice slice =
@@ -915,6 +951,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     ExpertContext gmm2ExpertContext = CreateExpertContext(commonConfig_);
     GMMAddrInfo gmm1AddrInfo{};
     GMMAddrInfo gmm2AddrInfo{};
+    gmm2AddrInfo.prefetchWeightScale = ep8Prefill_;
 
     // 两阶段各自跨专家、跨 Wave 轮转。GMM1 从物理核 0 正向分配，
     // GMM2同向分配；完成发布使用同一个方向常量。
@@ -969,6 +1006,16 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process()
 {
+    // Keep both shared projections, the dispatch owner and all consumers on the same schedule.
+    const auto bs = commonConfig_.tokenNum;
+    ep8Dispatch_ = FuseGateUp && !computeReplay_ && params_.inputScaleGmAddr != nullptr &&
+                  commonConfig_.worldSize == 8U && bs >= 32U && bs <= 1024U && (bs & (bs - 1U)) == 0U &&
+                  commonConfig_.tokenHiddenDim == 5120U && commonConfig_.moeExpertPerRank == 48U &&
+                  params_.tilingData->hiddenDim == 4608U && params_.tilingData->topK == 6U &&
+                  !params_.tilingData->variableTokenCounts && sharedExpertNum_ == 1U &&
+                  gmmExecutionConfig_.blockJob.totalJobs == 32U;
+    ep8Prefill_ = ep8Dispatch_ && bs == 1024U;
+    dispatchAsync_.ep8Prefill = ep8Dispatch_;
     this->ProcessWave(*this);
 }
 

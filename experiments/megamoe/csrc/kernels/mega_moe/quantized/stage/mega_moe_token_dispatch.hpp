@@ -34,7 +34,11 @@ struct ExpertDispatchCoreRange {
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
+// Occupancy uses the low two bits and group count mod 32 occupies bits 2..6.
+constexpr int32_t EP8_UNIFORM_128 = 1 << 7;
+
 struct DispatchAsyncState {
+    bool ep8Prefill = false;
     DispatchCopyProgress progress{};
     ExpertDispatchCoreRange completed{};
     uint32_t expertIdx = 0U;
@@ -217,6 +221,27 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     uint32_t coreGlobalRowEnd = coreRange.expertGlobalRowBegin + coreRange.localExpertRowEnd;
     // prefix 单调递增，二分找到与本核首行相交的第一个 source rank，避免从 rank 0 线性扫描。
     uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
+    const uint32_t ownedRows = coreGlobalRowEnd - coreGlobalRowBegin;
+    if (async != nullptr && async->ep8Prefill && sourceRankIdx < 8U &&
+        (ownedRows == 4U || ownedRows == 2U || ownedRows == 1U)) {
+        const uint32_t slot = localExpertId * 8U + sourceRankIdx;
+        const uint32_t after = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(slot));
+        if (coreGlobalRowEnd <= after) {
+            const uint32_t before = slot == 0U ? 0U :
+                static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(slot - 1U));
+            const uint64_t index = static_cast<uint64_t>(slot) * context.routeIndexAlignSize +
+                                   static_cast<uint64_t>(coreGlobalRowBegin - before) * sizeof(int32_t);
+            IssuePeerTokenCopies<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                context, params, winRankAddr, scratch, coreGlobalRowBegin, sourceRankIdx, index, ownedRows, async->progress);
+            FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                context, params, scratch, async->progress, 0U);
+            async->expertIdx = localExpertId;
+            async->completed = coreRange;
+            async->pending = true;
+            SetFlag<HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::DispatchDone));
+            return;
+        }
+    }
     if (FlashCompactPair(params.tilingData) && async == nullptr) {
         // Each local owner has a single clipped contiguous interval.
         // Start MTE2 at the first nonempty peer instead of buffering
@@ -567,7 +592,8 @@ template <bool NeedCumsumReload = false, bool PublishOccupancy = false, uint32_t
 __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
                                                        const BlockWorkspaceContext& countWorkspace,
                                                        const Params& params,
-                                                       TokenDispatchScratch<ActivationType>& scratch)
+                                                       TokenDispatchScratch<ActivationType>& scratch,
+                                                       bool ep8Prefill = false)
 {
     if constexpr (g_coreType == AIC) {
         return 0;
@@ -670,6 +696,13 @@ __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonCo
         // Low bits retain occupancy. Only the group count modulo the number
         // of owners contributes to the GMM2 starting block.
         if constexpr (GroupRows != 0U) {
+            if (ep8Prefill && readyState == 2) {
+                uint32_t mismatch = 0U;
+                for (uint32_t i = 0U; i < 48U; ++i) {
+                    mismatch |= static_cast<uint32_t>(scratch.expertTokenNumsOutTensor.GetValue(i)) ^ 128U;
+                }
+                if (mismatch == 0U) readyState |= EP8_UNIFORM_128;
+            }
             if (readyState == 2 && common.tokenNum <= 256U && common.worldSize == 64U && common.tokenHiddenDim == 5120U &&
                 (common.moeExpertPerRank == 6U || common.moeExpertPerRank == 7U)) {
                 uint32_t groups = 0U;

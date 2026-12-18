@@ -94,6 +94,7 @@ private:
 
 protected:
     bool computeReplay_ = false;
+    bool ep8Prefill_ = false;
     uint32_t sharedDownStart_ = 0U;
     bool peerExport_ = false;
     bool dualQuiet_ = false;
@@ -105,6 +106,7 @@ protected:
     __aicore__ inline void ProcessInputPreparationStage();
     __aicore__ inline bool ReuseSharedInput() const
     {
+        if (ep8Prefill_) return true;
         return ENABLE_A8W4 && params_.inputScaleGmAddr != nullptr && sharedExpertNum_ == 1U &&
             commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
             params_.tilingData->hiddenDim == 4608U && params_.tilingData->topK == 6U &&
@@ -575,6 +577,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
             gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
             // Shared activation uses its own completion protocol, never the routed tile sequence.
             gmmAddrInfo.gmmToEpilogueFlag = nullptr;
+            gmmAddrInfo.ep8SharedPrefill = ep8Prefill_;
         }
         RunGmm1A8W4<QuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M,
                     EPILOGUE_TILE_M, true>(sharedEpilogueOp_, params_, problemShape, gmmAddrInfo, startBlockIdx,
@@ -623,7 +626,8 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
     if (!cursor.gmm1Ready) {
         // 共享 GMM1 采用逐 AIC 完成 flag，与 routed GMM1 的逐 tile 序号相互独立。
         auto* flags = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedGmm1DonePtr);
-        if (commonConfig_.tokenNum > 512U && commonConfig_.worldSize == 64U && commonConfig_.moeExpertPerRank == 6U && commonConfig_.tokenHiddenDim == 5120U) {
+        if (ep8Prefill_ || (commonConfig_.tokenNum > 512U && commonConfig_.worldSize == 64U &&
+                            commonConfig_.moeExpertPerRank == 6U && commonConfig_.tokenHiddenDim == 5120U)) {
             if (!SharedLinesReady(flags, cursor.confirmed)) return false;
         } else {
         for (uint32_t core = 0U; core < blockNum_; ++core) {
@@ -730,6 +734,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
             timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
             gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
         }
+        gmmAddrInfo.ep8SharedPrefill = ep8Prefill_;
         RunGmm2A8W4<ActivationQuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
                     GMM1_TILE_M, true, true, false, false, false, aivWriteback>(
             problemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob, commonConfig_.tokenNum, 0U);

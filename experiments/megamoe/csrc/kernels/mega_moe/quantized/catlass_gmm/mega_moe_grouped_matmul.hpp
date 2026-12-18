@@ -147,6 +147,7 @@ class A8W4MatmulPipeline {
     Resource resource_;
     std::conditional_t<g_coreType == AscendC::AIC, Cube, Vector> block_;
     Config config_{};
+    bool ep8SharedPrefill_ = false;
     struct OperandAddresses {
         GM_ADDR aGlobal = nullptr;
         GM_ADDR bGlobal = nullptr;
@@ -237,6 +238,7 @@ public:
                           std::is_same_v<SA, typename Next::ElementMxScaleAType> &&
                           std::is_same_v<SB, typename Next::ElementMxScaleBType>,
                       "Cannot change GMM element types");
+        if constexpr (IsGmm2 && !PACKED_WEIGHT) ep8SharedPrefill_ = addr.ep8SharedPrefill;
         config_.m = config.m;
         expertTokenCount_ = addr.expertTokenCount;
         timer_ = addr.timer;
@@ -298,7 +300,7 @@ protected:
     // retain the AIV0 expansion and existing BFull/BEmpty protocol.
     __aicore__ inline bool NativeSharedB() const
     {
-        return !IsGmm2 && !PACKED_WEIGHT && !AivWriteback &&
+        return (!IsGmm2 || ep8SharedPrefill_) && !PACKED_WEIGHT && !AivWriteback &&
                ((config_.k == 5120U && config_.n == 4608U) ||
                 (config_.k == 2304U && config_.n == 5120U));
     }
@@ -396,11 +398,12 @@ public:
         planarSingle_ = config.sharedPolicy.useSmallBatchTiles;
         halfN_ = config.outputN;
     }
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
+    template <class InputReady = Catlass::EmptyClass>
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, InputReady inputReady = {})
     {
         // Logical activation columns map to contiguous gate/up pairs in GM.
         if (fused_) {
-            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U);
+            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U, inputReady);
         } else {
             Pipeline::ComputeProjection(m, n, rows, cols, n);
             if (!planarSingle_) {
