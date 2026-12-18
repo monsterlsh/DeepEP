@@ -15,8 +15,12 @@ from deep_ep_experimental.megamoe import api, backend as policy
 @pytest.mark.parametrize(
     "experts, options, override, resource, udma, expected",
     [
-        (384, {}, "", "", True, "urma"),
-        (448, {}, "auto", "dedicated", True, "urma"),
+        (384, {}, "", "", True, "hybrid"),
+        (448, {}, "auto", "dedicated", True, "hybrid"),
+        (384, {"mma_type": "fp4xfp4", "route_weight_before_quant": True}, "", "", True, "hybrid"),
+        (448, {"mma_type": "fp4xfp4", "route_weight_before_quant": True, "combine_transport": "hybrid"},
+         "auto", "dedicated", True, "hybrid"),
+        (384, {"num_shared_experts": 0, "combine_transport": "hybrid"}, "auto", "dedicated", True, "hybrid"),
         (384, {"combine_transport": "mte"}, "", "", True, "mte"),
         (384, {"num_shared_experts": 0}, "", "", True, "mte"),
         (448, {"num_shared_experts": 0}, "auto", "dedicated", True, "mte"),
@@ -41,18 +45,52 @@ def test_flash_reserves_peer_queues_without_switching_compute_plan(
 
     monkeypatch.setattr(backend.dist, "get_world_size", lambda group: group.size())
     monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    monkeypatch.setattr(backend.ext, "buffer_size", lambda *args, **kw: 160 << 20)
     monkeypatch.setattr(policy, "_board_supports_udma", lambda: udma)
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", resource)
     runtime = Mock(wraps=api._MegaRuntime)
     monkeypatch.setattr(api, "_MegaRuntime", runtime)
-    buf = api.SymmBuffer(Group64(), experts, 4096, 6, 5120, 2304, **{"num_shared_experts": 1, **options})
+    capacity = 1024 if options.get("mma_type") == "fp4xfp4" or options.get("combine_transport") == "hybrid" else 4096
+    buf = api.SymmBuffer(
+        Group64(), experts, capacity, 6, 5120, 2304, ranks_per_node=8, **{"num_shared_experts": 1, **options}
+    )
     try:
         assert runtime.call_args.kwargs.get("backend", "mte") == expected
+        assert buf.peer_queues_reserved == (expected == "hybrid")
+        assert not buf._urma_capable
         for bs in (1, 256, 257, 1024, 1025, 4096):
-            assert policy.select_call_backend(buf, bs) == "mte"
+            if bs <= capacity:
+                assert policy.select_call_backend(buf, bs) == "mte"
     finally:
         buf.destroy()
+
+
+@pytest.mark.parametrize("failure", ["local", "remote"])
+def test_failed_combine_bank_init_closes_runtime_on_every_rank(backend, monkeypatch, failure):
+    class Group8(backend.dist.ProcessGroup):
+        def size(self):
+            return 8
+
+    def initialize(*args):
+        backend.events.append("banks")
+        if failure == "local":
+            raise RuntimeError("injected bank failure")
+
+    def gather(out, value, **kwargs):
+        out[:] = [value] * 8
+        if "banks" in backend.events and failure == "remote":
+            out[-1] = ("injected bank failure", None)
+
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    monkeypatch.setattr(backend.ext, "buffer_size", lambda *args, **kw: 160 << 20)
+    monkeypatch.setattr(backend.ext, "_init_combine_banks", initialize, raising=False)
+    with pytest.raises(ValueError, match="injected bank failure"):
+        api.SymmBuffer(Group8(), 384, 1, 6, 5120, 2304, route_weight_before_quant=True,
+                       combine_transport="mte", early_reduce=True)
+    assert backend.events[-2:] == ["banks", "close"]
+    assert backend.events.count("close") == 1
 
 
 @pytest.mark.parametrize("shared", [0, 1], ids=["A8W4-S0", "A8W4-A8W8"])

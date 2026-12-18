@@ -425,7 +425,7 @@ class SymmBuffer:
         self.early_reduce = early_reduce
         self.peer_queues_reserved = peer_put
         if peer_put:
-            runtime_kwargs["backend"] = "urma"
+            runtime_kwargs["backend"] = "hybrid"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if early_reduce:
             error = None
@@ -434,8 +434,14 @@ class SymmBuffer:
                 ext._init_combine_banks(address, capacity, size, num_experts // size,
                                         num_max_tokens_per_rank, mma_type == "fp4xfp4")
             except Exception as failure:
-                error = str(failure)
-            collective_check(group, "initialize BF16 combine banks", error)
+                error = str(failure) or type(failure).__name__
+            try:
+                collective_check(group, "initialize BF16 combine banks", error)
+            except BaseException:
+                # A failed constructor leaves nobody to call destroy(). Every
+                # rank sees the same failure and must release the session.
+                self._runtime.close()
+                raise
         if bf16:
             self._runtime.barrier()
 
