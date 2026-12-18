@@ -32,7 +32,7 @@ Flash 推理使用 H=5120、I=2304、K=6、E=384 或 448、S=0 或 1。S=1 时�
 
 `--combine-transport mte` 保留纯 MTE，`hybrid` 请求专用队列，`auto` 依赖平台和形状。预留队列只证明资源选择。核实实际跨机发送还需检查 Timer 的行数、被选中的 peer 和回退状态。`--early-reduce 1` 要求等长且已预加权。`--rms-eps 1e-6` 开启融合 RMSNorm。
 
-`--flash-profiles` 接受 JSON。每个键采用 `路由精度/EP/E/S/BS`，例如 `a4w4/64/448/1/128`。值可包含 `wave_groups`、`dispatch_slots`、`combine_transport` 和 `early_reduce`。显式命令行参数优先。每个 BS 独立启动，`resources.json` 记录实际计划、Dispatch 占用、工作区和对称窗口。调优比较同精度、同路由、同容量的逐轮最慢卡耗时。缺少对照数据时不建议手工覆盖默认值。
+`--flash-profiles` 接受 JSON。每个键采用 `路由精度/EP/E/S/BS`，例如 `a4w4/64/448/1/128`。值可包含 `wave_groups`、`dispatch_slots`、`a4_mte_schedule`、`combine_transport` 和 `early_reduce`。显式命令行参数优先。每个 BS 独立启动，`resources.json` 记录实际计划、Dispatch 占用、工作区和对称窗口。调优比较同精度、同路由、同容量的逐轮最慢卡耗时。缺少对照数据时不建议手工覆盖默认值。
 
 原清单共 18 项。当前已有对应功能代码的 16 项包含同源双行搬运、BF16 哨兵、双缓冲、两层 A4W4 及 BF16 RMSNorm。另有两项保留实现差异。
 
@@ -40,3 +40,46 @@ Flash 推理使用 H=5120、I=2304、K=6、E=384 或 448、S=0 或 1。S=1 时�
 2. MegaMHC 已能生成和复用双精度输入。独立的单核融合 MegaMHC 生产者仍可由 DeepGEMM 提供。Torch 组合生产者的耗时应独立统计。
 
 尚需设备证据的项目包括跨节点通信顺序、迟到 rank、同缓冲区复用、设备时钟校准、RMSNorm 与双量化误差、各档最优参数及相对同精度 DeepGEMM 的性能。不同精度和不同共享配置的时间不能混作同一基线。
+
+## 迁移后回归与 A4W4 调优
+
+Python 和原生扩展的 `api_protocol` 已更新到 10。重新构建并使用配套的 wheel。下列命令在 DeepEP 根目录执行。多机时先完成[环境准备](flash-acceptance.md#环境分组和运行顺序)，每个节点使用相同的参数、不同的 NODE_RANK。先用 `--plan` 确认启动参数，空闲后去掉该选项运行。
+
+### 计数复用和协议
+
+- 等长 A8W4 复用同一个窗口。在 EP16 E448 S0、EP32 E384 S0 和 EP32 E448 S0 上分别延迟 rank 14、25 和 28。第 65 轮从 balanced 切换为 skewed，检查 rank 0 的计数和延迟源的输出。69 轮输出须逐轮匹配独立 MTE 窗口，接收计数和累计值须一致。
+- EP64 的 Compact Pair 和 Dense Count 要求全组开启量化前加权。关闭时，优化和兼容内核都使用普通 Rail 或直接发送，H5120 的 FP8 记录为 5280 B。验证时固定 MTE、等长、S1 共享 FP8、不设置 clamp，让 rank 0 使用 `layout="legacy", legacy_batch_size=BS`，其他 rank 使用 `layout="auto"`，覆盖 E384/448、BS256/257/512。每组与全组统一布局的输出、计数对照。原生共享计算和在 Torch 中计算 BF16 共享专家的 rank 也须按相同的全组共享专家数选择输入协议。
+- EP64 Hybrid 会话要求全组 MTE 可达。缺 UDMA 映射或可用队列的 peer 使用 MTE。纯 URMA 计算仍需要全组 UDMA。分别验证纯 MTE、混合链路、专用队列可用时的计数、输出和实际传输行数。
+
+```bash
+case_script=experiments/megamoe/scripts/flash_case.py
+python "$case_script" reuse --ep 16 --experts 448 --mode a8w4 --shared 0 --plan
+python "$case_script" reuse --ep 32 --experts 384 --mode a8w4 --shared 0 --plan
+python "$case_script" reuse --ep 32 --experts 448 --mode a8w4 --shared 0 --plan
+```
+
+### A4W4 调度实验
+
+`a4_mte_schedule` 适用于 EP8/16/32 等长 Flash A4W4，默认 0。可通过 SymmBuffer、批量运行的 JSON profile 或 `--a4-mte-schedule` 指定。多个选项取数值之和，S0 最大为 3，S1 最大为 7。EP64 继续使用原有路径。
+
+| 数值 | 调度 | 验证重点 |
+| --- | --- | --- |
+| 1 | MTE 按完整 BF16 行回传 | 生产核完成 FIX 后每个 slice 发布一次。核对输出、首笔回传和尾段 |
+| 2 | 单独派发首个非空 M256 | 参与核共同搬运首组，其余组保持原 wave 边界。对比 Dispatch 至首个 GMM 的时间 |
+| 4 | S1 共享 GMM1 与 AIV1 派发重叠 | 共享 GMM2 等待所有 AIV0 完成激活。覆盖无路由、空专家和延迟源 |
+
+第一轮在 EP8 对照默认调度，先跑精度和 69 轮复用。第二轮在 EP32 E384 S1、BS512 固定 `dispatch_slots=6`，分别对照开关 0、1、2、4、7。另固定开关 0，单独改变 `wave_groups` 为 8、4、2。下例展示单档定位，正式六档复测时移除 `--bs 512`，保持相同的 buffer 容量。调优配置使用独立输出路径。
+
+```bash
+case_script=experiments/megamoe/scripts/flash_case.py
+python "$case_script" cpu --ep 8 --experts 384 --mode a4w4 --shared 1 --a4-mte-schedule 7 --plan
+python "$case_script" reuse --ep 8 --experts 384 --mode a4w4 --shared 1 --a4-mte-schedule 7 --plan
+for mask in 0 1 2 4 7; do
+  for phase in cpu perf; do
+    python "$case_script" "$phase" --ep 32 --experts 384 --mode a4w4 --shared 1 --bs 512 \
+      --wave-groups 8 --dispatch-slots 6 --a4-mte-schedule "$mask" --plan
+  done
+done
+```
+
+先检查 `resources.json` 的 `flash_schedule`，再比较关闭 Timer 的每轮最慢 rank P50、P95，保留完整分布和同机基线。开启 `--variant early` 时，单独观察 `early_reduced_rows`、`early_reduce_max_us`、`combine_recycle_max_us`。提前完成的行数按 AIV 求和，耗时取最长 AIV 区间。旧归档没有这些统计，不补零。
