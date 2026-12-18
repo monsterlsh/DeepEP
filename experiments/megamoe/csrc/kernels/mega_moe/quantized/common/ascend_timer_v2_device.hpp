@@ -148,6 +148,22 @@ public:
         WriteEnd(timingId, AscendC::GetSystemCycle());
     }
 
+    __aicore__ inline void Start(OptimizedAscendTimer::TailTiming type)
+    {
+        if (!Enabled()) return;
+        WriteWave(type, OptimizedAscendTimer::NO_WAVE);
+        WriteStart(type, AscendC::GetSystemCycle());
+    }
+
+    __aicore__ inline void End(OptimizedAscendTimer::TailTiming type, uint32_t completedRows = 0U)
+    {
+        if (!Enabled()) return;
+        WriteEnd(type, AscendC::GetSystemCycle());
+        if (type == OptimizedAscendTimer::AIV_EARLY_REDUCE) {
+            WriteValue(countersBase_ + OptimizedAscendTimer::EARLY_REDUCED_ROWS, completedRows);
+        }
+    }
+
     // 旁路观察已有生命周期边界，不改变活动tile状态，不增加任何流水同步。
     __aicore__ inline int BeginBoundary(OptimizedAscendTimer::DynamicTimingType type)
     {

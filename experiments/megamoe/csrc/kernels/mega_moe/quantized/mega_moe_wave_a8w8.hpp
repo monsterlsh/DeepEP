@@ -989,7 +989,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 阶段 3：等待所有 rank 的 Combine 发送完成，再执行本卡 Unpermute。
     if constexpr (g_coreType == AIV) {
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
+        const bool traceReduce = timer_.Enabled() && params_.tilingData->earlyReduce != 0U;
+        if (traceReduce) timer_.Start(OptimizedAscendTimer::AIV_EARLY_REDUCE);
         const uint32_t completed = ReduceReadyPrefix(tokenUnpermuteConfig_, commonConfig_, params_);
+        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_EARLY_REDUCE, completed);
         timer_.Start(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
         timer_.End(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
@@ -998,8 +1001,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
         UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, false, WAVE_ROWS>(
             tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig, completed);
-        RecycleCombineRows(tokenUnpermuteConfig_, commonConfig_, params_);
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
+        if (traceReduce) timer_.Start(OptimizedAscendTimer::AIV_COMBINE_RECYCLE);
+        RecycleCombineRows(tokenUnpermuteConfig_, commonConfig_, params_);
+        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_COMBINE_RECYCLE);
     }
     // 恢复入口时保存的溢出模式。
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);

@@ -937,7 +937,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
     // 阶段 5：所有 rank 完成 Combine 结果发送后，AIV 执行输出聚合。
     if constexpr (g_coreType == AIV) {
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
+        const bool traceReduce = timer_.Enabled() && params_.tilingData->earlyReduce != 0U;
+        if (traceReduce) timer_.Start(OptimizedAscendTimer::AIV_EARLY_REDUCE);
         const uint32_t completed = ReduceReadyPrefix(tokenUnpermuteConfig_, commonConfig_, params_);
+        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_EARLY_REDUCE, completed);
         timer_.Start(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         if (peerExport_) {
             // Readers of epoch zero may still be active, so publish
@@ -959,8 +962,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
         timer_.Start(OptimizedAscendTimer::AIV_UNPERMUTE);
         UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, false, GMM1_TILE_M>(
             tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig, completed);
-        RecycleCombineRows(tokenUnpermuteConfig_, commonConfig_, params_);
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
+        if (traceReduce) timer_.Start(OptimizedAscendTimer::AIV_COMBINE_RECYCLE);
+        RecycleCombineRows(tokenUnpermuteConfig_, commonConfig_, params_);
+        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_COMBINE_RECYCLE);
     }
 }
 
