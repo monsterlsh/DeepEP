@@ -22,6 +22,10 @@ def parse(argv=None):
     parser.add_argument("--shared", type=int, choices=(0, 1), required=True)
     parser.add_argument("--mode", choices=("a4w4", "a8w4"), required=True)
     parser.add_argument("--bs", type=int, choices=BS, nargs="+", default=list(BS))
+    parser.add_argument("--a4-mte-schedule", type=int, choices=range(8), default=0,
+                        help="1 full-row Combine, 2 leading Dispatch, 4 shared overlap. Add to combine.")
+    parser.add_argument("--wave-groups", type=int, choices=range(1, 17))
+    parser.add_argument("--dispatch-slots", type=int, choices=range(2, 7))
     parser.add_argument("--variant", choices=VARIANTS, default="standard")
     parser.add_argument("--root", type=Path, default=Path(os.getenv("RUN_ROOT", "flash-results")))
     parser.add_argument("--mega-test", type=Path, default=Path(os.getenv("MEGA_TEST", ROOT.parents[2] / "mega_test")))
@@ -30,6 +34,14 @@ def parse(argv=None):
     args = parser.parse_args(argv)
     if args.workers < 1 or len(args.bs) != len(set(args.bs)):
         parser.error("Use positive workers and unique BS values")
+    if args.a4_mte_schedule and (
+        args.ep == 64 or args.mode != "a4w4" or (args.a4_mte_schedule & 4 and not args.shared)
+    ):
+        parser.error("A4 MTE scheduling requires EP8/16/32 A4W4. Shared overlap requires S1.")
+    if args.a4_mte_schedule and args.phase not in ("cpu", "perf", "reuse"):
+        parser.error("Use A4 MTE scheduling with cpu, perf or reuse")
+    if (args.wave_groups or args.dispatch_slots) and args.phase not in ("cpu", "perf"):
+        parser.error("Use tuning options with cpu or perf")
     if args.phase == "before" and args.mode != "a8w4":
         parser.error("The b4adf14e wheel does not have native two-layer A4W4")
     if args.variant == "hybrid" and args.ep != 64:
@@ -62,6 +74,9 @@ def commands(args, environ):
     route = args.variant if args.variant in ("random", "skewed") else "balanced"
     name = f"{mode}_E{args.experts}_S{args.shared}"
     base = args.root.resolve() / f"ep{args.ep}"
+    tuning = {k: getattr(args, k) for k in ("a4_mte_schedule", "wave_groups", "dispatch_slots") if getattr(args, k)}
+    if tuning:
+        name += "_" + "_".join(f"{k}-{v}" for k, v in tuning.items())
     output = base / args.variant / name / ("bs_" + bs.replace(",", "-")) / args.phase
     cache = base / "golden"
     env = dict(environ)
@@ -72,8 +87,9 @@ def commands(args, environ):
         env.update(DEEPEP_MEGAMOE_BACKEND="auto", DEEPEP_MEGAMOE_RESOURCE_MODE="dedicated")
     # Persist the exact profile for the benchmark and its CPU oracle.
     profile = {"early": {"early_reduce": True}, "rms": {"rms_eps": 1e-6},
-               "hybrid": {"combine_transport": "hybrid"}}.get(args.variant)
-    if profile:
+               "hybrid": {"combine_transport": "hybrid"}}.get(args.variant, {})
+    profile.update(tuning)
+    if profile and args.phase != "reuse":
         model = json.loads(cfg.read_text(encoding="utf-8"))
         cfg = output.parent / f"case.node{node}.json"
         if not args.plan:
@@ -106,7 +122,8 @@ def commands(args, environ):
                                          "--golden-dir", str(cache), "--bs-values", bs, "--output-dir", str(output)]))
     elif args.phase == "reuse":
         result.append((ROOT, torchrun + [str(suite / "reuse_ep64.py"), "--num-experts", str(args.experts),
-                                        "--shared", str(args.shared), "--routed-mode", mode, "--combine-transport", "mte"]))
+                                        "--shared", str(args.shared), "--routed-mode", mode, "--combine-transport", "mte",
+                                        "--a4-mte-schedule", str(args.a4_mte_schedule)]))
     return result, env, output
 
 

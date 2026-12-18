@@ -11,6 +11,7 @@
 
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "mega_moe_peermem.hpp"
+#include "mega_moe_a4_mte_schedule.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -161,6 +162,12 @@ private:
             workspaceSize += coreFlagBytes;
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
+        }
+        if ((SelectA4MteSchedule(*tilingData) & A4_MTE_SHARED_OVERLAP) != 0U) {
+            // One cache line for each AIV0, including lanes with no shared
+            // gate/up tile. Reset with the other per-launch flags.
+            flagSharedActivationDonePtr = base + workspaceSize;
+            workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 

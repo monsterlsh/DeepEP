@@ -58,7 +58,7 @@ def load_config(name, bs_values=None, *, numerics=None):
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
     supported = required | {
         "alignment", "shared_weight_bits", "numerics", "combine_transport", "early_reduce",
-        "wave_groups", "dispatch_slots", "flash_profiles", "rms_eps",
+        "wave_groups", "dispatch_slots", "a4_mte_schedule", "flash_profiles", "rms_eps",
     }
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
@@ -263,7 +263,7 @@ def flash_options(config, world, routed):
     """Use measured overrides only for the exact precision, EP, E, S and BS."""
     schedule = config.get("flash_profiles", {})
     model = config["model"]
-    allowed = {"combine_transport", "early_reduce", "wave_groups", "dispatch_slots"}
+    allowed = {"combine_transport", "early_reduce", "wave_groups", "dispatch_slots", "a4_mte_schedule"}
     selected = []
     for bs in config["bs_values"]:
         key = f"{routed}/{world}/{model['num_experts']}/{model['num_shared_experts']}/{bs}"
@@ -365,6 +365,7 @@ def run(args, config, group):
         route_weight_before_quant=numerics["route_weight_before_quant"],
         wave_groups=options.get("wave_groups", 0),
         dispatch_slots=options.get("dispatch_slots", 0),
+        a4_mte_schedule=options.get("a4_mte_schedule", 0),
         early_reduce=options.get("early_reduce", False),
         combine_transport=options.get("combine_transport", "auto"),
         **model,

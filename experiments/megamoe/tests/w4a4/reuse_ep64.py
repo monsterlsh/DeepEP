@@ -131,7 +131,7 @@ def verify_round(index, case, output, expected, stats, cumulative):
         raise AssertionError(f"{label} output differs from isolated MTE: {metrics}")
 
 
-def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
+def run_scenario(torch, group, config, transport, late_ms, early_reduce=False, a4_mte_schedule=0):
     model, rank = config["model"], group.rank()
     experts = model["num_experts"]
     settings = benchmark.numerical_settings(config)
@@ -154,6 +154,8 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
             route_weight_before_quant=True,
             combine_transport=selected_transport,
             early_reduce=bool(early_reduce and reuse),
+            # Use the untuned kernel and a fresh window as the numerical reference.
+            a4_mte_schedule=a4_mte_schedule if reuse else 0,
         )
 
         def stage(case):
@@ -218,7 +220,8 @@ def run_scenario(torch, group, config, transport, late_ms, early_reduce=False):
         passed=True, ep_size=world, model=model, routed_mode=settings["routed_mode"], combine_transport=transport,
         peer_queues_reserved=queues, isolated_mte_inputs=len(isolated), rounds=len(ROUNDS),
         checked_tokens_per_rank=sum(case.bs for case in ROUNDS), late_rank=delayed,
-        late_ms=late_ms, early_reduce=early_reduce, delayed_rounds_zero_based=DELAYED_ROUNDS,
+        late_ms=late_ms, early_reduce=early_reduce, a4_mte_schedule=a4_mte_schedule,
+        delayed_rounds_zero_based=DELAYED_ROUNDS,
     )
 
 
@@ -230,6 +233,7 @@ def parse_args(argv=None):
     parser.add_argument("--routed-mode", choices=MODES)
     parser.add_argument("--combine-transport", choices=("auto", "mte", "hybrid"), default="auto")
     parser.add_argument("--early-reduce", action="store_true")
+    parser.add_argument("--a4-mte-schedule", type=int, choices=range(8), default=0)
     parser.add_argument("--late-ms", type=int, default=50, help="Delay the selected source after the host barrier")
     args = parser.parse_args(argv)
     if args.late_ms <= 0:
@@ -241,6 +245,11 @@ def parse_args(argv=None):
     else:
         shared = 1 if args.shared is None else args.shared
         args.scenarios = [(args.num_experts or 384, shared, args.routed_mode or "a4w4")]
+    if args.a4_mte_schedule and (
+        args.matrix or args.routed_mode == "a8w4" or args.combine_transport == "hybrid"
+        or (args.a4_mte_schedule & 4 and args.shared == 0)
+    ):
+        parser.error("Use A4 MTE scheduling on one A4W4 case and enable S1 for shared overlap")
     return args
 
 
@@ -250,6 +259,8 @@ def main():
     local = int(os.environ.get("LOCAL_WORLD_SIZE", 0))
     if not (2 <= world <= 128 and 1 <= local <= world and world % local == 0):
         raise RuntimeError("Use torchrun with 2-128 ranks and equal ranks per node")
+    if args.a4_mte_schedule and world not in (8, 16, 32):
+        raise ValueError("A4 MTE scheduling requires EP8/16/32")
     valid = [s for s in args.scenarios if s[0] % world == 0 and s[0] // world <= 128]
     if not valid:
         raise ValueError(f"No selected model can shard its experts across EP{world}")
@@ -261,13 +272,16 @@ def main():
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = api.StoreGroup.from_env()
     try:
-        collective_check(group, "reuse options", None, (args.scenarios, args.combine_transport, args.late_ms, args.early_reduce))
+        collective_check(group, "reuse options", None, (
+            args.scenarios, args.combine_transport, args.late_ms, args.early_reduce, args.a4_mte_schedule
+        ))
         for scenario in args.scenarios:
             config = configuration(*scenario)
             collective_check(group, "reuse config", None, config)
             if group.rank() == 0:
                 print(f"[REUSE] {scenario} transport={args.combine_transport}", flush=True)
-            report = run_scenario(torch, group, config, args.combine_transport, args.late_ms, args.early_reduce)
+            report = run_scenario(torch, group, config, args.combine_transport, args.late_ms,
+                                  args.early_reduce, args.a4_mte_schedule)
             if group.rank() == 0:
                 print(json.dumps(report), flush=True)
         group.close()

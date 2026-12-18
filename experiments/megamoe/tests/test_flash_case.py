@@ -107,3 +107,30 @@ def test_published_case_commands_match_matrix():
     for row in deferred:
         commands = [v for v in row.values() if v.startswith("python ")]
         assert commands and all(runner.parse(shlex.split(v)[2:]).plan for v in commands)
+
+
+@pytest.mark.parametrize("phase", ["cpu", "perf"])
+def test_a4_schedule_isolated_case(phase, tmp_path):
+    args = arguments(32, "a4w4", 384, 1, phase) + ["--root", str(tmp_path), "--bs", "512"]
+    env = {"NODE_RANK": "0", "MASTER_ADDR": "head", "HCCL_IF_IP": "head"}
+    _, _, original = runner.commands(runner.parse(args), env)
+    tuned = runner.parse(args + ["--a4-mte-schedule", "7", "--wave-groups", "4", "--dispatch-slots", "6"])
+    steps, _, output = runner.commands(tuned, env)
+    assert output != original
+    cmd = steps[-1][1]
+    cfg = benchmark.load_config(cmd[cmd.index("--config") + 1], "512", numerics="deepgemm-a4w4")
+    assert benchmark.flash_options(cfg, 32, "a4w4") == dict(a4_mte_schedule=7, wave_groups=4, dispatch_slots=6)
+
+
+@pytest.mark.parametrize("ep,mode,s", [(32, "a4w4", 0), (64, "a4w4", 1), (8, "a8w4", 1)])
+def test_reject_unsupported_a4_schedule(ep, mode, s):
+    with pytest.raises(SystemExit):
+        runner.parse(arguments(ep, mode, 384, s, "perf") + ["--a4-mte-schedule", "4"])
+
+
+def test_a4_reuse_uses_selected_schedule(tmp_path):
+    args = runner.parse(arguments(8, "a4w4", 384, 1, "reuse") + ["--a4-mte-schedule", "7", "--root", str(tmp_path)])
+    steps, _, _ = runner.commands(args, {})
+    command = steps[-1][1]
+    assert command[command.index("--a4-mte-schedule") + 1] == "7"
+    assert not list(tmp_path.iterdir())

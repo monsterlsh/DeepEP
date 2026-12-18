@@ -51,6 +51,8 @@ def parse_args(argv=None):
     parser.add_argument("--flash-profiles", type=Path, help="JSON keyed by precision/EP/E/S/BS")
     parser.add_argument("--wave-groups", type=int, choices=range(0, 17))
     parser.add_argument("--dispatch-slots", type=int, choices=(0, 2, 3, 4, 5, 6))
+    parser.add_argument("--a4-mte-schedule", type=int, choices=range(8),
+                        help="A4W4 EP8/16/32 mask: 1 full rows, 2 leading dispatch, 4 shared overlap")
     parser.add_argument("--early-reduce", type=int, choices=(0, 1))
     parser.add_argument("--combine-transport", choices=("auto", "mte", "hybrid"))
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
@@ -105,6 +107,8 @@ def make_plan(args):
     if args.wave_groups is not None or args.dispatch_slots is not None:
         config["wave_groups"] = args.wave_groups or 0
         config["dispatch_slots"] = args.dispatch_slots or 0
+    if args.a4_mte_schedule is not None:
+        config["a4_mte_schedule"] = args.a4_mte_schedule
     if args.early_reduce is not None:
         config["early_reduce"] = bool(args.early_reduce)
     if args.combine_transport is not None:

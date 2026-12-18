@@ -94,6 +94,7 @@ def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault, w
     config["model"].update(hidden=64, intermediate_hidden=64)
     rank = reuse.late_source(experts, world)
     events, windows = [], []
+    flags = (7 if shared else 3) if mode == "a4w4" and world == 8 and not fault else 0
     group = SimpleNamespace(
         rank=lambda: rank, size=lambda: world, all_gather=lambda values, stage: [values] * world,
         barrier=lambda stage: events.append(stage),
@@ -113,6 +114,7 @@ def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault, w
             assert not windows or windows[-1].closed
             assert kw["mma_type"] == ("fp4xfp4" if mode == "a4w4" else "fp8xfp4")
             assert kw["num_max_tokens_per_rank"] == 257 and kw["route_weight_before_quant"]
+            assert kw["a4_mte_schedule"] == (flags if len(windows) == len(reuse.CASES) else 0)
             self.peer_queues_reserved = kw["combine_transport"] == "hybrid"
             self.closed, self.launches = False, []
             self.topk_idx = np.empty((257, 6), np.int32).view(Array)
@@ -158,7 +160,8 @@ def test_isolated_then_queued_reuse(monkeypatch, mode, shared, experts, fault, w
         with pytest.raises(AssertionError, match="round=64"):
             reuse.run_scenario(torch, group, config, transport, 20)
         return
-    report = reuse.run_scenario(torch, group, config, transport, 20)
+    report = reuse.run_scenario(torch, group, config, transport, 20, a4_mte_schedule=flags)
+    assert report["a4_mte_schedule"] == flags
     assert report["passed"] and report["ep_size"] == world
     assert report["peer_queues_reserved"] == (transport == "hybrid")
     assert len(windows) == 1 + len(reuse.CASES) and all(w.closed for w in windows)

@@ -64,7 +64,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4,
                                 bool peer_put, bool early_reduce,
-                                uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts)
+                                uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts,
+                                uint32_t a4_mte_schedule)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -101,6 +102,9 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
+    t.a4MteSchedule = static_cast<uint8_t>(a4_mte_schedule);
+    TORCH_CHECK(a4_mte_schedule == optimized::SelectA4MteSchedule(t),
+                "Unsupported A4 MTE schedule for this shape, transport or AIC/AIV topology");
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
     if (is_a8w4 && !is_a4w4) {
@@ -152,7 +156,7 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     return {{"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
             {"ub_capacity_bytes", platform_.ub}, {"peer_put", t.peerPutMode},
-            {"combine_banks", 1 + t.earlyReduce}, {"routed_bits", is_a4w4_ ? 4 : 8}};
+            {"a4_mte_schedule", t.a4MteSchedule}, {"combine_banks", 1 + t.earlyReduce}, {"routed_bits", is_a4w4_ ? 4 : 8}};
 }
 
 void Plan::enable_compute_replay()

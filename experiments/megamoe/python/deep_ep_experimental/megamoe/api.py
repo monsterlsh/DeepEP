@@ -127,6 +127,7 @@ class SymmBuffer:
         early_reduce: bool = False,
         wave_groups: int = 0,
         dispatch_slots: int = 0,
+        a4_mte_schedule: int = 0,
     ):
         import torch
         import torch.distributed as dist
@@ -155,7 +156,13 @@ class SymmBuffer:
             integer("dispatch_slots", dispatch_slots, 0, 6)
             if dispatch_slots == 1:
                 raise ValueError("dispatch_slots must be 0 (automatic) or 2..6")
-            tune = early_reduce or wave_groups or dispatch_slots
+            integer("a4_mte_schedule", a4_mte_schedule, 0, 7)
+            if a4_mte_schedule and (
+                mma_type != "fp4xfp4" or size not in (8, 16, 32) or combine_transport == "hybrid"
+                or (a4_mte_schedule & 4 and num_shared_experts != 1)
+            ):
+                raise ValueError("a4_mte_schedule requires EP8/16/32 A4W4 MTE, shared overlap also requires S1")
+            tune = early_reduce or wave_groups or dispatch_slots or a4_mte_schedule
             if type(early_reduce) is not bool or (tune and not (
                     num_experts in (384, 448) and num_topk == 6
                     and num_max_tokens_per_rank <= 1024 and hidden == 5120 and intermediate_hidden == 2304
@@ -296,6 +303,7 @@ class SymmBuffer:
             early_reduce,
             wave_groups,
             dispatch_slots,
+            a4_mte_schedule,
             peer_put,
             session_backend,
             urma_clos,
@@ -409,6 +417,7 @@ class SymmBuffer:
                         False,
                         0,
                         **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
+                        **({"a4_mte_schedule": a4_mte_schedule} if a4_mte_schedule else {}),
                     )
                 )
                 if ws_bytes > 0:
@@ -422,6 +431,7 @@ class SymmBuffer:
             runtime_kwargs["backend"] = session_backend
         self._wave_groups = wave_groups
         self._dispatch_slots = dispatch_slots
+        self._a4_mte_schedule = a4_mte_schedule
         self.early_reduce = early_reduce
         self.peer_queues_reserved = peer_put
         if peer_put:
@@ -588,6 +598,8 @@ class SymmBuffer:
             extra_kwargs = {}
             if self._wave_groups or self._dispatch_slots:
                 extra_kwargs.update(wave_groups=self._wave_groups, dispatch_slots=self._dispatch_slots)
+            if self._a4_mte_schedule:
+                extra_kwargs["a4_mte_schedule"] = self._a4_mte_schedule
             if self.early_reduce:
                 extra_kwargs["early_reduce"] = True
             if self.peer_queues_reserved and bs <= 1024:

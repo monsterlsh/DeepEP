@@ -59,7 +59,7 @@ def configuration(args, world):
             or (model["hidden"], model["intermediate_hidden"], model["num_topk"]) != (5120, 2304, 6)
             or cfg["shared_weight_bits"] != 8):
         raise ValueError("Expected EP8/16/32/64, E384/448, S0/1, H5120 I2304 K6, A8W8 shared")
-    unsupported = {"rms_eps", "wave_groups", "dispatch_slots", "combine_transport", "early_reduce", "flash_profiles"}
+    unsupported = {"rms_eps", "wave_groups", "dispatch_slots", "a4_mte_schedule", "combine_transport", "early_reduce", "flash_profiles"}
     if unsupported.intersection(cfg):
         raise ValueError("b4adf14e comparison supports only the standard profile")
     return cfg

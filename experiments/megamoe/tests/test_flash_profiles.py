@@ -74,3 +74,39 @@ def test_batch_node_round_trip_of_flash_config(tmp_path):
     path.write_text(json.dumps(dict(config, invalid=True)))
     with pytest.raises(ValueError, match="schema"):
         load_config(path)
+
+
+@pytest.mark.parametrize("world", [8, 16, 32])
+@pytest.mark.parametrize("shared,schedule", [(0, 3), (1, 7)])
+def test_a4_mte_schedule_reaches_workspace_and_plan(backend, monkeypatch, world, shared, schedule):
+    class Group(backend.dist.ProcessGroup):
+        def size(self):
+            return world
+
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(backend.dist, "all_gather_object", lambda dst, val, **kw: dst.__setitem__(slice(None), [val] * world))
+    seen = []
+
+    class Plan(backend.ext.Plan):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args)
+            seen.append(("plan", kwargs["a4_mte_schedule"]))
+
+    def workspace(*args, **kwargs):
+        seen.append(("workspace", kwargs["a4_mte_schedule"]))
+        return 4096
+
+    monkeypatch.setattr(backend.ext, "Plan", Plan)
+    monkeypatch.setattr(backend.ext, "buffer_size", lambda *args, **kwargs: 160 << 20)
+    monkeypatch.setattr(backend.ext, "max_workspace_bytes", workspace, raising=False)
+    kwargs = dict(mma_type="fp4xfp4", route_weight_before_quant=True, num_shared_experts=shared)
+    buf = api.SymmBuffer(Group(), 384, 512, 6, 5120, 2304, a4_mte_schedule=schedule, **kwargs)
+    try:
+        buf.prepare(512)
+        assert seen == [("workspace", schedule), ("plan", schedule)]
+    finally:
+        buf.destroy()
+
+    for invalid in ([4, 8] if not shared else [8]):
+        with pytest.raises(ValueError, match="a4_mte_schedule"):
+            api.SymmBuffer(Group(), 384, 512, 6, 5120, 2304, a4_mte_schedule=invalid, **kwargs)
