@@ -111,11 +111,11 @@ void CheckEpochWrap()
     assert(first == ArrivalEpoch(129, true));
     assert(RailMarker(0) != 0 && RailMarker(0) != RailMarker(128));
     assert(RailMarker(126) != RailMarker(254));
-    for (uint32_t world : {8U, 16U, 32U, 64U}) {
-        for (uint32_t n : {1U, 6U, 7U, 8U, 12U, 48U}) {
+    for (uint32_t world : {4U, 8U, 16U, 24U, 32U, 64U, 128U}) {
+        for (uint32_t n : {1U, 6U, 7U, 8U, 12U, 14U, 28U, 48U}) {
             const uint32_t stride = opt::CalcMteExpertCountRankStride(n);
             assert(NeedsCountPaddingClear(world, 1U, n, stride) == (n != stride));
-            assert(NeedsCountPaddingClear(world, 0U, n, stride) == (world == 64U && n != stride));
+            assert(NeedsCountPaddingClear(world, 0U, n, stride) == (n != stride));
             for (bool rail : {false, true}) {
                 std::vector<uint32_t> slots(world * stride, first);
                 for (uint32_t src = 0; src < world; ++src) {
@@ -136,15 +136,16 @@ void CheckEpochWrap()
     }
 }
 
-void CheckEp64LateSource(uint32_t n)
+void CheckLateSource(uint32_t world, uint32_t n, uint32_t shared)
 {
     using namespace MegaMoeCountEpoch;
     auto t = Shape<MegaMoeOptimizedTilingData>(n, 1);
     auto old = Shape<MegaMoeTilingData>(n, 1);
-    const uint32_t world = t.epWorldSize;
+    t.epWorldSize = old.epWorldSize = world;
+    t.sharedExpertNum = old.sharedExpertNum = shared;
     const uint32_t stride = opt::CalcMteExpertCountRankStride(n);
-    assert(stride == 8 && stride == legacy::CalcMteExpertCountRankStride(n));
-    const uint32_t late = world * n / stride;  // source 48 (E384) or 56 (E448)
+    assert(stride == legacy::CalcMteExpertCountRankStride(n));
+    const uint32_t late = world - 1U;  // rank zero does not relay this source
     for (bool optimized : {false, true}) {
         std::vector<uint32_t> slots(world * stride, 0);
         for (uint32_t round = 0; round <= 64; ++round) {
@@ -223,9 +224,15 @@ int main()
 {
     CheckDirectPrefill();
     CheckEpochWrap();
+    for (uint32_t world : {8U, 16U, 32U, 64U}) {
+        for (uint32_t experts : {384U, 448U}) {
+            for (uint32_t shared : {0U, 1U}) {
+                CheckLateSource(world, experts / world, shared);
+            }
+        }
+    }
     for (uint32_t experts : {6U, 7U}) {
         CheckFlashPolicy(experts);
-        CheckEp64LateSource(experts);
         CheckReuse(experts);
     }
 }

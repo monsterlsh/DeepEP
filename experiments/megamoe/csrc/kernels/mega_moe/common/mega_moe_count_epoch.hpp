@@ -41,11 +41,11 @@ constexpr inline uint32_t RailMarker(uint32_t counter)
 #if defined(__CCE_AICORE__)
 __host__ __aicore__
 #endif
-constexpr inline bool NeedsCountPaddingClear(uint32_t world, uint32_t shared, uint32_t experts, uint32_t stride)
+constexpr inline bool NeedsCountPaddingClear(uint32_t world, uint32_t /*shared*/, uint32_t experts, uint32_t stride)
 {
-    // EP64 can return to padded decode after either Flash dense or regular
-    // prefill. Both reuse the same window, regardless of the input barrier.
-    return experts != stride && (world == 64U || (DirectPrefillWorld(world) && shared != 0U));
+    // Both S0 and S1 switch to padded source rows on a rail-capable decode.
+    // The prefill barrier does not invalidate stale words outside its dense table.
+    return experts != stride && (world <= 8U || world % 8U == 0U);
 }
 
 #if defined(__CCE_AICORE__)

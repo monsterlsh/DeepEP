@@ -57,7 +57,12 @@ def late_source(experts, world):
     # on EP64. On EP8 the stride is exact, so delay the last valid rank.
     local = experts // world
     stride = (local + 7) // 8 * 8
-    return min(world - 1, (experts + stride - 1) // stride)
+    late = min(world - 1, (experts + stride - 1) // stride)
+    # The skewed return targets rank 0. If it also relays the delayed
+    # source, its own local barrier hides a stale count in the padded tail.
+    if world != 64 and late % 8 == 0 and late + 1 < world:
+        late += 1
+    return late
 
 
 def device_pair(torch, pair, *, fp8):

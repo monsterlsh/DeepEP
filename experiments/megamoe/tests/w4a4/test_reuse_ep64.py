@@ -17,6 +17,8 @@ def test_exact_epoch_wrap_and_matrix():
     assert reuse.DELAYED_ROUNDS == (64, 66)
     assert {e: reuse.late_source(e, 64) for e in reuse.EXPERTS} == {384: 48, 448: 56}
     assert {e: reuse.late_source(e, 8) for e in reuse.EXPERTS} == {384: 7, 448: 7}
+    assert {e: reuse.late_source(e, 16) for e in reuse.EXPERTS} == {384: 15, 448: 14}
+    assert {e: reuse.late_source(e, 32) for e in reuse.EXPERTS} == {384: 25, 448: 28}
     args = reuse.parse_args(["--matrix"])
     assert set(args.scenarios) == set(product((384, 448), (0, 1), ("a4w4", "a8w4")))
     for experts, shared, mode in args.scenarios:
@@ -39,7 +41,7 @@ def test_missing_or_nonfinite_isolated_row_fails(value):
 
 
 @pytest.mark.parametrize("experts", [384, 448])
-@pytest.mark.parametrize("world", [8, 64])
+@pytest.mark.parametrize("world", [8, 16, 32, 64])
 def test_receive_counts_include_late_source_and_empty_experts(experts, world):
     local = experts // world
     histograms = np.zeros((world, len(reuse.CASES), experts), dtype=np.int64)
