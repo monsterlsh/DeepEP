@@ -259,7 +259,6 @@ PY
 ~~~bash
 cd "$EP_ROOT" || exit 1
 export RUN_ROOT=/shared/results/ep64-run-001
-export MEGA_TEST=/path/to/mega_test
 export NODE_RANK=0 HCCL_IF_IP=192.0.2.1
 export MASTER_ADDR=192.0.2.1 MASTER_PORT=29654
 export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:26733"
@@ -268,13 +267,13 @@ shape=(--ep 64 --mode a4w4 --experts 384 --shared 1)
 python "$case_script" perf "${shape[@]}" --plan
 ~~~
 
-各阶段必须由八台机器按相同顺序执行。先确认全部节点完成 Golden，再统一启动后续阶段。`cascade` 需要包含 `benchmark.flash_accuracy` 和 `benchmark.flash_report` 的 mega_test 环境。
+各阶段必须由八台机器按相同顺序执行。先确认全部节点完成 Golden，再统一启动后续阶段。下例在全部节点使用 DeepEP 内置级联，无需准备 `mega_test`。外部级联的选择方式见[验收手册](flash-acceptance.md#环境分组和运行顺序)。
 
 ~~~bash
 python "$case_script" golden "${shape[@]}"
 # 八台都完成 golden 后，再执行下面三步
 python "$case_script" cpu "${shape[@]}" &&
-python "$case_script" cascade "${shape[@]}" &&
+python "$case_script" cascade --bundled-cascade "${shape[@]}" &&
 python "$case_script" perf "${shape[@]}"
 ~~~
 

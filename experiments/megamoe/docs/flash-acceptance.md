@@ -133,9 +133,12 @@ done
 3. 每台机器在 DeepEP 根目录启动相同 case。NODE_RANK 从 0 连续编号，每机 8 个进程。MASTER_ADDR 取实际 rank 0 机器的通信 IP，HCCL_IF_IP 使用本机 IP。MASTER_PORT 和 SHMEM 端口不同且均空闲。多组作业使用不同端口和 RUN_ROOT。若使用本地盘，汇总时按全局 rank 归档各机结果。
 4. 先生成或校验 CPU Golden，再做当前版 CPU 对照与级联对照，然后单独运行配对计时。跨机 CPU 生成速度差异较大时，先在所有主机完成 golden 阶段再运行 cpu 和 cascade。Golden 复用须通过版本、形状、输入、路由和内容摘要检查。新旧版性能用同一台机器、同一拓扑和无其他任务干扰的窗口。
 
+`cascade` 随 DeepEP 源码提供[独立小算子实现](../flash_cascade/)。新环境只需准备上面的运行环境和配套的 MegaMoE wheel，无需拉取 `mega_test` 或设置 `MEGA_TEST`。
+
+如需使用外部级联，脚本依次按 `--mega-test`、环境变量 `MEGA_TEST`、与 DeepEP 同级的 `mega_test` 确定目录。所选目录缺少精度入口、专家实现或报告工具时，自动使用内置版本。多机建议在每个节点都加 `--bundled-cascade` 统一使用内置代码。`--plan` 中的 `flash_cascade.accuracy` 和 `flash_cascade.report` 表示内置版本。实际运行中出现的精度或通信错误会直接报错。
+
 ~~~bash
-# 单机示例。路径改为实际 checkout 和独立的结果目录。
-export MEGA_TEST=/path/to/mega_test
+# 单机示例。为每次验收选择独立的结果目录。
 export RUN_ROOT=/path/to/results/flash-001
 export NODE_RANK=0 MASTER_ADDR=127.0.0.1 MASTER_PORT=29654
 export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:26733
@@ -224,7 +227,7 @@ done
 | --- | --- | --- | --- |
 | golden | 同一 BF16 源生成预量化输入、原始权重和 scale，计算全部路由与共享输出 | 每档每个源 rank 都有完整有效缓存，选中 token 为 0 到 BS−1 | 按契约摘要分目录的 rank_*.npz |
 | cpu | DeepEP 融合调用两次。计数器初值 7，分别保存一次和累加结果 | 单次计数等于 CPU 直方图，第二次等于 7 加两倍直方图。每个 rank 的所有元素与 CPU 比较 | rank_0/bs_*/accuracy.json、各 rank 的 manifest.json |
-| cascade | 在 mega_test 中用相同 BF16 源、权重和 TopK 显式分发到专家。级联使用独立小算子。回传后按原 token 和 TopK 槽位累加，再加共享输出 | DeepEP 对 CPU、级联对 CPU、DeepEP 对级联三组均通过，且本地专家计数逐项一致。结果缺失按失败处理 | rank 0 写出的 a*w4_E*_S*/bs_*.json 和 summary.csv |
+| cascade | 用相同 BF16 源、权重和 TopK 显式分发到专家。级联使用独立小算子。回传后按原 token 和 TopK 槽位累加，再加共享输出 | DeepEP 对 CPU、级联对 CPU、DeepEP 对级联三组均通过，且本地专家计数逐项一致。结果缺失按失败处理 | rank 0 写出的 a*w4_E*_S*/bs_*.json 和 summary.csv |
 | perf | 调用本仓 benchmark 的 --mode perf --measure-timer --timer，采集独立流水 | 计时开关前后输出有限且通过 assert_close（rtol=0.02，atol=0.01），各 rank 数据完整有效。每个开关各有 60 个逐轮最慢卡样本 | timer_samples.json、timer_pair.json、timer_backend.json、timer/、resources.json |
 | before | 使用迁移前 b4adf14e wheel 的原始 A8W4 算子，在同一输入上复用配对采样逻辑 | 对齐预量化数据、权重、加权时机、限幅、计时和 EP。A4W4 没有原生旧基线，必须写 N/A | 旧版本 manifest、精度记录、逐 rank 配对样本和分位数 |
 

@@ -91,7 +91,11 @@ CPU 参考与算子默认在 GMM2 后施加路由权重。选择 `--numerics dee
 
 #### Flash EP64
 
-[EP8、EP16、EP32 和 EP64 验收手册](docs/flash-acceptance.md)包含 CPU、mega_test 级联、迁移前后配对计时及暂缓的泛化用例。
+[EP8、EP16、EP32 和 EP64 验收手册](docs/flash-acceptance.md)包含 CPU、小算子级联、迁移前后配对计时及暂缓的泛化用例。DeepEP 已内置 [Flash 级联](flash_cascade/)，无需另行下载 `mega_test`。安装配套的 MegaMoE wheel 后，可在 DeepEP 根目录预览单机八卡的三方精度检查，去掉 `--plan` 即可运行。
+
+```bash
+python experiments/megamoe/scripts/flash_case.py cascade --ep 8 --experts 384 --mode a4w4 --shared 1 --bs 32 --plan
+```
 
 固定等长的 Flash W4A8 或 W4A4 推理可在优化版 MTE 计算计划中使用 SHMEM UDMA 回传专家结果。具体条件、同步方式及与 DeepGEMM 的差异见 [Flash EP64 迁移说明](docs/flash-ep64-migration.md)。以下为常规路径的共享专家和通信策略。
 

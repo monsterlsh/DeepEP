@@ -1,6 +1,8 @@
 import importlib.util
 from itertools import product
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -27,7 +29,10 @@ def test_all_acceptance_plans(ep, tmp_path):
         for phase in ("golden", "cpu", "perf", "cascade", "before"):
             if phase == "before" and mode == "a4w4":
                 continue
-            args = runner.parse(arguments(ep, mode, experts, shared, phase) + ["--plan", "--root", str(tmp_path)])
+            options = ["--bundled-cascade"] if phase == "cascade" else []
+            args = runner.parse(
+                arguments(ep, mode, experts, shared, phase) + ["--plan", "--root", str(tmp_path), *options]
+            )
             final_node = ep // 8 - 1
             steps, env, output = runner.commands(args, {"NODE_RANK": str(final_node)})
             assert not output.exists()
@@ -38,14 +43,66 @@ def test_all_acceptance_plans(ep, tmp_path):
                     assert (cfg["model"]["num_experts"], cfg["model"]["num_shared_experts"]) == (experts, shared)
                     assert tuple(cfg["bs_values"]) == runner.BS
                 if "--ranks" in cmd:
-                    assert cmd[cmd.index("--ranks") + 1] == f"{ep-8}-{ep-1}"
+                    assert cmd[cmd.index("--ranks") + 1] == f"{ep - 8}-{ep - 1}"
                 if "--node-rank" in cmd:
                     assert cmd[cmd.index("--node-rank") + 1] == str(final_node)
                     assert cmd[cmd.index("--nnodes") + 1] == str(ep // 8)
             if phase == "perf":
                 assert "--measure-timer" in cmd and "--timer" in cmd and f"0-{ep - 1}" in cmd
             if phase == "cascade":
-                assert any("benchmark.flash_accuracy" in cmd for _, cmd in steps)
+                assert "flash_cascade.accuracy" in steps[1][1]
+                assert len(steps) == (3 if final_node == 0 else 2)
+
+
+def test_cascade_without_sibling_checkout(tmp_path, monkeypatch):
+    # Exercise the actual module entry points in a clean source tree without torchrun or a wheel.
+    import shutil
+
+    root = tmp_path / "DeepEP/experiments/megamoe"
+    shutil.copytree(runner.ROOT / "flash_cascade", root / "flash_cascade", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(runner, "ROOT", root)
+    args = runner.parse(arguments(8, "a4w4", 384, 1, "cascade") + ["--root", str(tmp_path), "--plan"])
+    steps, _, output = runner.commands(args, {})
+    assert not output.exists()
+    assert len(steps) == 3
+    (_, golden), (cwd, worker), (report_cwd, report) = steps
+    assert "deep_ep_experimental.megamoe.golden" in golden
+    assert cwd == report_cwd == root
+    assert worker[worker.index("--module") + 1] == "flash_cascade.accuracy"
+    assert report[2] == "flash_cascade.report"
+    assert str(output) in worker and str(output / "summary.csv") in report
+    for module in ("flash_cascade.accuracy", "flash_cascade.report"):
+        subprocess.run([sys.executable, "-B", "-m", module, "--help"], cwd=root, check=True, capture_output=True)
+
+
+def test_cascade_checkout_selection(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner, "ROOT", tmp_path / "DeepEP/experiments/megamoe")
+    sibling = tmp_path / "mega_test"
+    custom = tmp_path / "custom"
+    for folder in (sibling, custom):
+        for name in ("benchmark/flash_accuracy.py", "benchmark/flash_report.py", "backend/flash_cascade.py"):
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    def selection(*options, env=None):
+        args = runner.parse(arguments(8, "a8w4", 448, 0, "cascade") + ["--plan", *options])
+        (_, _), (cwd, worker), (report_cwd, report) = runner.commands(args, env or {})[0]
+        assert cwd == report_cwd
+        return cwd, worker[worker.index("--module") + 1], report[2]
+
+    external = ("benchmark.flash_accuracy", "benchmark.flash_report")
+    bundled = (runner.ROOT, "flash_cascade.accuracy", "flash_cascade.report")
+    env = {"MEGA_TEST": str(custom)}
+    assert selection() == (sibling, *external)
+    assert selection(env=env) == (custom, *external)
+    assert selection("--mega-test", str(sibling), env=env) == (sibling, *external)
+    assert selection("--bundled-cascade", env=env) == bundled
+    (custom / "backend/flash_cascade.py").unlink()
+    assert selection(env=env) == bundled
+    assert "incomplete mega_test" in capsys.readouterr().err
+    assert selection("--mega-test", str(tmp_path / "missing")) == bundled
+    assert "bundled Flash cascade" in capsys.readouterr().err
 
 
 def test_no_fabricated_before_or_hybrid():
