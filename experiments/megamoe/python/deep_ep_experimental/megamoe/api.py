@@ -128,6 +128,7 @@ class SymmBuffer:
         wave_groups: int = 0,
         dispatch_slots: int = 0,
         a4_mte_schedule: int = 0,
+        hybrid_schedule: int = 0,
     ):
         import torch
         import torch.distributed as dist
@@ -158,6 +159,10 @@ class SymmBuffer:
             if dispatch_slots == 1:
                 raise ValueError("dispatch_slots must be 0 (automatic) or 2..6")
             integer("a4_mte_schedule", a4_mte_schedule, 0, 7)
+            integer("hybrid_schedule", hybrid_schedule, 0, 1)
+            if hybrid_schedule and (size != 64 or ranks_per_node != 8 or combine_transport != "hybrid"
+                                    or num_shared_experts != 1 or a4_mte_schedule or wave_groups == 1):
+                raise ValueError("hybrid_schedule requires EP64 Hybrid, eight ranks/node, S1 and multi-group waves")
             # Select before workspace sizing. Each AIV0 needs a completion
             # slot when AIV1 can start dispatch during the shared projection.
             if (not a4_mte_schedule and mma_type == "fp4xfp4" and size == 8 and num_experts == 384
@@ -174,7 +179,7 @@ class SymmBuffer:
                 or (a4_mte_schedule & 4 and num_shared_experts != 1)
             ):
                 raise ValueError("a4_mte_schedule requires EP8/16/32 A4W4 MTE, shared overlap also requires S1")
-            tune = early_reduce or wave_groups or dispatch_slots or a4_mte_schedule
+            tune = early_reduce or wave_groups or dispatch_slots or a4_mte_schedule or hybrid_schedule
             if type(early_reduce) is not bool or (tune and not (
                     num_experts in (384, 448) and num_topk == 6
                     and num_max_tokens_per_rank <= 1024 and hidden == 5120 and intermediate_hidden == 2304
@@ -316,6 +321,7 @@ class SymmBuffer:
             wave_groups,
             dispatch_slots,
             a4_mte_schedule,
+            hybrid_schedule,
             peer_put,
             session_backend,
             urma_clos,
@@ -440,6 +446,7 @@ class SymmBuffer:
                         0,
                         **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
                         **({"a4_mte_schedule": a4_mte_schedule} if a4_mte_schedule else {}),
+                        **({"hybrid_schedule": hybrid_schedule} if hybrid_schedule else {}),
                     )
                 )
                 if ws_bytes > 0:
@@ -454,6 +461,7 @@ class SymmBuffer:
         self._wave_groups = wave_groups
         self._dispatch_slots = dispatch_slots
         self._a4_mte_schedule = a4_mte_schedule
+        self._hybrid_schedule = hybrid_schedule
         self.early_reduce = early_reduce
         self.peer_queues_reserved = peer_put
         if peer_put:
@@ -632,6 +640,8 @@ class SymmBuffer:
                 wave_groups = 14
             if wave_groups or self._dispatch_slots:
                 extra_kwargs.update(wave_groups=wave_groups, dispatch_slots=self._dispatch_slots)
+            if self._hybrid_schedule:
+                extra_kwargs["hybrid_schedule"] = self._hybrid_schedule
             if self._a4_mte_schedule:
                 extra_kwargs["a4_mte_schedule"] = self._a4_mte_schedule
             if self.early_reduce:
@@ -1650,7 +1660,7 @@ def _run(
                     tiled = False
                 use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
-                if (b.early_reduce or b._wave_groups or b._dispatch_slots) and (not use_optimized or force_s0_mte):
+                if (b.early_reduce or b._wave_groups or b._dispatch_slots or b._hybrid_schedule) and (not use_optimized or force_s0_mte):
                     raise ValueError("Tuning requires optimized routed weights and FP8 shared experts")
                 if native_a4:
                     if not use_optimized or b.routed_mode != "a4w4":

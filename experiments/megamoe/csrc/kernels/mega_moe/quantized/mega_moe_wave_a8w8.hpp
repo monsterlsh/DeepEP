@@ -268,6 +268,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     sharedExpertNum_ = tilingData->sharedExpertNum;
     if constexpr (A4W4) {
         a4MteSchedule_ = SelectA4MteSchedule(*tilingData);
+        if (HybridLeading(*tilingData)) {
+            // Reuse the leading-group and shared-activation protocols. The
+            // row owner and UDMA queues continue to come from peerRows_.
+            a4MteSchedule_ |= A4_MTE_LEADING_DISPATCH | A4_MTE_SHARED_OVERLAP;
+        }
     }
     uint32_t gmm1SchedulerWidth = GMM1_INTERLEAVED ? tilingData->hiddenDim : tilingData->hiddenDim / ACTIVATION_N_HALF;
     gmm1TilesPerMGroup_ = Ops::Base::CeilDiv(gmm1SchedulerWidth, static_cast<uint32_t>(L1_TILE_N));

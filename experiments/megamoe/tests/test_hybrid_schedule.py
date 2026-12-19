@@ -11,7 +11,8 @@ from deep_ep_experimental.megamoe.benchmark import check_hybrid_schedule, flash_
 @pytest.mark.parametrize("mode", ["a8w4", "a4w4"])
 @pytest.mark.parametrize("experts", [384, 448])
 @pytest.mark.parametrize("early", [False, True])
-def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, early):
+@pytest.mark.parametrize("mask", [0, 1])
+def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, early, mask):
     class Group(backend.dist.ProcessGroup):
         def size(self):
             return 64
@@ -33,7 +34,7 @@ def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, ea
 
     monkeypatch.setattr(backend.ext, "Plan", Plan)
     model = dict(num_experts=experts, num_shared_experts=1, num_topk=6, hidden=5120, intermediate_hidden=2304)
-    opts = dict(combine_transport="hybrid", early_reduce=early)
+    opts = dict(combine_transport="hybrid", early_reduce=early, hybrid_schedule=mask)
     config = dict(model=model, bs_values=[1024], flash_profiles={f"{mode}/64/{experts}/1/1024": opts})
     assert flash_options(config, 64, mode) == opts
     assert flash_options(config, 32, mode) == {}
@@ -45,6 +46,7 @@ def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, ea
         for bs in (512, 1024, 32, 512):
             buf.prepare(bs)
         assert len(plans) == 3
+        assert all(p.get("hybrid_schedule", 0) == mask for p in plans)
         assert all(p["peer_put"] and p.get("early_reduce", False) is early for p in plans)
         if early:
             init.assert_called_once_with(4096, 160 << 20, 64, experts // 64, 1024, a4)
@@ -53,9 +55,12 @@ def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, ea
     finally:
         buf.destroy()
     # The bank stride follows capacity even for a later call with a smaller BS.
-    schedule = dict(peer_put=1, routed_bits=4 if a4 else 8, combine_banks=1 + early, combine_bank_bytes=60 << 20)
+    schedule = dict(peer_put=1, hybrid_schedule=mask, hybrid_leading=0, routed_bits=4 if a4 else 8,
+                    combine_banks=1 + early, combine_bank_bytes=60 << 20)
     res = dict(flash_schedule=schedule, prepared_bs=512, max_tokens=1024, symmetric_buffer_bytes=160 << 20)
     check_hybrid_schedule(opts, res, model, mode, True)
+    small = dict(res, prepared_bs=256, flash_schedule=dict(schedule, hybrid_leading=mask & 1))
+    check_hybrid_schedule(opts, small, model, mode, True)
     for k, v in schedule.items():
         with pytest.raises(RuntimeError, match="mismatch"):
             check_hybrid_schedule(opts, dict(res, flash_schedule={**schedule, k: v + 1}), model, mode, True)
@@ -64,3 +69,17 @@ def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, ea
     with pytest.raises(RuntimeError, match="symmetric"):
         check_hybrid_schedule(opts, dict(res, symmetric_buffer_bytes=(1 + early) * (60 << 20) - 1), model, mode, True)
     check_hybrid_schedule({"combine_transport": "mte"}, {}, model, mode, False)
+
+
+@pytest.mark.parametrize("world", [8, 16, 32, 64])
+def test_no_hybrid_schedule_on_other_paths(backend, monkeypatch, world):
+    class Group(backend.dist.ProcessGroup):
+        def size(self):
+            return world
+
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(backend.dist, "all_gather_object", lambda dst, val, **kw: dst.__setitem__(slice(None), [val] * world))
+    with pytest.raises(ValueError, match="hybrid_schedule"):
+        api.SymmBuffer(Group(), 384, 1024, 6, 5120, 2304, ranks_per_node=8, num_shared_experts=1,
+                       route_weight_before_quant=True, combine_transport="mte" if world == 64 else "hybrid",
+                       hybrid_schedule=1)

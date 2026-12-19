@@ -227,7 +227,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
            c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, bool peer_put, bool early_reduce,
-           uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts, uint32_t a4_mte_schedule)
+           uint32_t wave_groups, uint32_t dispatch_slots, uint32_t external_shared_experts, uint32_t a4_mte_schedule, uint32_t hybrid_schedule)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
@@ -241,6 +241,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                             max_tokens <= 1024 && shared_experts <= 1 && IsFlashExpertPartition(world, experts);
     TORCH_CHECK(!(early_reduce || wave_groups || dispatch_slots) || flash_plan,
                 "Tuning requires a fixed-length Flash plan with evenly sharded E384/448");
+    TORCH_CHECK(!hybrid_schedule || (flash_plan && peer_put && shared_experts == 1 && world == 64 && ranks_per_node == 8),
+                "Hybrid schedule requires an EP64 S1 Flash plan and dedicated peer queues");
     TORCH_CHECK(!a4_mte_schedule || (flash_plan && is_a4w4 && !peer_put),
                 "a4_mte_schedule requires a fixed-length Flash A4W4 MTE plan");
     TORCH_CHECK(!is_a4w4 || flash_plan,
@@ -293,7 +295,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
             tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put, early_reduce,
-            wave_groups, dispatch_slots, external_shared_experts, a4_mte_schedule);
+            wave_groups, dispatch_slots, external_shared_experts, a4_mte_schedule, hybrid_schedule);
         workspace_bytes = is_a4w4 ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }
@@ -364,7 +366,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
-                            int64_t shared_intermediate, bool include_mte, bool is_a4w4, uint32_t a4_mte_schedule)
+                            int64_t shared_intermediate, bool include_mte, bool is_a4w4, uint32_t a4_mte_schedule, uint32_t hybrid_schedule)
 {
     const PlatformInfo platform = GetPlatformInfo();
     int64_t max_bytes = 0;
@@ -382,7 +384,7 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
                 tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK, tiling.moeExpertPerRank, tiling.epWorldSize,
                 tiling.numMaxTokensPerRank, tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
                 tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts, is_a4w4,
-                false, false, 0, 0, 0, a4_mte_schedule);
+                hybrid_schedule != 0, false, 0, 0, 0, a4_mte_schedule, hybrid_schedule);
             mte_ws = is_a4w4 ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;

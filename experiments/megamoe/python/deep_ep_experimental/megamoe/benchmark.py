@@ -58,7 +58,7 @@ def load_config(name, bs_values=None, *, numerics=None):
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
     supported = required | {
         "alignment", "shared_weight_bits", "numerics", "combine_transport", "early_reduce",
-        "wave_groups", "dispatch_slots", "a4_mte_schedule", "flash_profiles", "rms_eps",
+        "wave_groups", "dispatch_slots", "a4_mte_schedule", "hybrid_schedule", "flash_profiles", "rms_eps",
     }
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
@@ -268,6 +268,8 @@ def check_hybrid_schedule(options, resources, model, routed, queues):
     stride = resources["max_tokens"] * model["num_topk"] * model["hidden"] * 2
     expected = dict(peer_put=1, combine_banks=banks, combine_bank_bytes=stride,
                     routed_bits=4 if routed == "a4w4" else 8)
+    expected["hybrid_schedule"] = options.get("hybrid_schedule", 0)
+    expected["hybrid_leading"] = int(resources["prepared_bs"] <= 256 and expected["hybrid_schedule"] & 1)
     if not queues or any(schedule.get(k) != v for k, v in expected.items()):
         raise RuntimeError(f"Hybrid schedule mismatch: reserved={queues} expected={expected} actual={schedule}")
     if resources["symmetric_buffer_bytes"] < banks * stride:
@@ -278,7 +280,7 @@ def flash_options(config, world, routed):
     """Use measured overrides only for the exact precision, EP, E, S and BS."""
     schedule = config.get("flash_profiles", {})
     model = config["model"]
-    allowed = {"combine_transport", "early_reduce", "wave_groups", "dispatch_slots", "a4_mte_schedule"}
+    allowed = {"combine_transport", "early_reduce", "wave_groups", "dispatch_slots", "a4_mte_schedule", "hybrid_schedule"}
     selected = []
     for bs in config["bs_values"]:
         key = f"{routed}/{world}/{model['num_experts']}/{model['num_shared_experts']}/{bs}"
@@ -381,6 +383,7 @@ def run(args, config, group):
         wave_groups=options.get("wave_groups", 0),
         dispatch_slots=options.get("dispatch_slots", 0),
         a4_mte_schedule=options.get("a4_mte_schedule", 0),
+        hybrid_schedule=options.get("hybrid_schedule", 0),
         early_reduce=options.get("early_reduce", False),
         combine_transport=options.get("combine_transport", "auto"),
         **model,

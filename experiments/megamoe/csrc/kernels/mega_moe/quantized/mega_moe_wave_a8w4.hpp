@@ -270,6 +270,7 @@ private:
     // Keep enough groups for the 32 cubes, limiting outstanding input rows.
     __aicore__ inline uint32_t LeadingDispatchGroups() const
     {
+        if (HybridLeading(*params_.tilingData)) return 1U;
         const uint32_t routes = commonConfig_.tokenNum * params_.tilingData->topK;
         if (routes == 0U || routes > 6U * GMM1_TILE_M ||
             commonConfig_.tokenHiddenDim != 5120U || params_.tilingData->hiddenDim != 4608U ||
@@ -360,8 +361,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
     }
     // Publish the leading M tile as soon as its own stores complete, while retaining
     // the full wave for compute and activation scheduling.
+    // Cap the planner itself: one hot expert may otherwise consume the
+    // entire wave before the leading-group limit below is consulted.
     const uint32_t issueLimit = commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
-        commonConfig_.tokenNum > 256U && commonConfig_.tokenNum <= 1024U && position.globalTokenIndex == 0
+        (commonConfig_.tokenNum > 256U || HybridLeading(*params_.tilingData)) &&
+        commonConfig_.tokenNum <= 1024U && position.globalTokenIndex == 0
         && sharedExpertNum_ == 1U && params_.tilingData->topK == 6U
         ? waveMGroupCount + 1U : mGroupsPerWave_;
     ExpertTokenRange range = PlanAivRange(issueLimit,

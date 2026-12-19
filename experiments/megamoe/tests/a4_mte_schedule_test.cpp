@@ -94,6 +94,30 @@ int main()
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224);
     std::vector<uint8_t> storage(48U << 20U);
+    for (auto experts : {384U, 448U}) {
+        auto hybrid = Shape(64, experts, 1);
+        hybrid.dispatchRanksPerNode = 8;
+        hybrid.mGroupsPerWave = 8;
+        hybrid.peerPutMode = 1;
+        const opt::WorkspaceInfo base(storage.data(), &hybrid);
+        hybrid.hybridSchedule = opt::HYBRID_LEADING;
+        assert(opt::ValidHybridSchedule(hybrid));
+        const opt::WorkspaceInfo overlap(storage.data(), &hybrid);
+        assert(overlap.flagSharedActivationDonePtr != nullptr);
+        assert(overlap.flagResetElementCount == base.flagResetElementCount + 32 * opt::INT_CACHELINE);
+        assert(overlap.gmm2ReadyPtr == base.gmm2ReadyPtr);
+        for (auto bs : {1U, 32U, 64U, 128U, 256U, 257U, 512U, 1024U}) {
+            hybrid.bs = bs;
+            assert(opt::HybridLeading(hybrid) == (bs <= 256U));
+        }
+        hybrid.peerPutMode = 0;
+        assert(!opt::ValidHybridSchedule(hybrid));
+        for (auto groups : {2U, 4U, 8U}) {
+            CheckWaves(std::vector<uint32_t>(experts / 64, 256U), groups);
+            CheckWaves({0, 0, 769, 0, 1, 255, 513}, groups);
+            CheckWaves({0, 0, 0, 0, 0, 0}, groups);
+        }
+    }
     for (auto world : {8U, 16U, 32U}) {
         for (auto experts : {384U, 448U}) {
             for (auto shared : {0U, 1U}) {
