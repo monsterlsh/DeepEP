@@ -156,7 +156,9 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     return {{"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
             {"ub_capacity_bytes", platform_.ub}, {"peer_put", t.peerPutMode},
-            {"a4_mte_schedule", t.a4MteSchedule}, {"combine_banks", 1 + t.earlyReduce}, {"routed_bits", is_a4w4_ ? 4 : 8}};
+            {"a4_mte_schedule", t.a4MteSchedule}, {"combine_banks", 1 + t.earlyReduce},
+            {"combine_bank_bytes", int64_t(t.numMaxTokensPerRank) * t.topK * t.h * 2},
+            {"routed_bits", is_a4w4_ ? 4 : 8}};
 }
 
 void Plan::enable_compute_replay()

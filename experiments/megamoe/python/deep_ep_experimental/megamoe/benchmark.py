@@ -259,6 +259,21 @@ def main():
         raise
 
 
+def check_hybrid_schedule(options, resources, model, routed, queues):
+    """Reject a fallback or a stale native plan before recording Hybrid samples."""
+    if options.get("combine_transport") != "hybrid":
+        return
+    schedule = resources["flash_schedule"]
+    banks = 2 if options.get("early_reduce", False) else 1
+    stride = resources["max_tokens"] * model["num_topk"] * model["hidden"] * 2
+    expected = dict(peer_put=1, combine_banks=banks, combine_bank_bytes=stride,
+                    routed_bits=4 if routed == "a4w4" else 8)
+    if not queues or any(schedule.get(k) != v for k, v in expected.items()):
+        raise RuntimeError(f"Hybrid schedule mismatch: reserved={queues} expected={expected} actual={schedule}")
+    if resources["symmetric_buffer_bytes"] < banks * stride:
+        raise RuntimeError("Hybrid symmetric window cannot hold the requested BF16 combine banks")
+
+
 def flash_options(config, world, routed):
     """Use measured overrides only for the exact precision, EP, E, S and BS."""
     schedule = config.get("flash_profiles", {})
@@ -453,6 +468,7 @@ def run(args, config, group):
             resources.update(kernel_variant="ht_a4", flash_schedule=dict(
                 routed_bits=4, peer_put=0, row_bytes=h // 2 + h // 32, dispatch_slots=3, combine_banks=2,
             ))
+        check_hybrid_schedule(options, resources, model, routed, buffer.peer_queues_reserved)
         (case / "resources.json").write_text(json.dumps(resources, indent=2), encoding="utf-8")
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
