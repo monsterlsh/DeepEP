@@ -126,8 +126,8 @@ private:
     __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Cursor, const ExpertTokenPosition& waveEndPosition,
                                            ExpertContext& gmm2ExpertContext, GMMAddrInfo& gmm2AddrInfo,
                                            GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence,
-                                           uint32_t allCoreCombineExpertIndex,
-                                           ExpertContext& allCoreCombineExpertContext);
+                                           ExpertTokenPosition& dispatchPosition, bool& hasPreparedWave,
+                                           uint64_t waveId);
 
     __aicore__ inline UnpermuteBufferConfig InitTokenUnpermuteBuffers();
 
@@ -736,7 +736,7 @@ template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm2Wave(
     ExpertTokenPosition& gmm2Cursor, const ExpertTokenPosition& waveEndPosition, ExpertContext& gmm2ExpertContext,
     GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence,
-    uint32_t allCoreCombineExpertIndex, ExpertContext& allCoreCombineExpertContext)
+    ExpertTokenPosition& dispatchPosition, bool& hasPreparedWave, uint64_t waveId)
 {
     uint32_t rowSequence = 0U;
     while (!IsSameExpertTokenPosition(gmm2Cursor, waveEndPosition) && gmm2Cursor.expertIdx < moeExpertPerRank_) {
@@ -810,10 +810,26 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 // owns SwiGLU, so waiting here cannot block the current slice.
                 if (peerRows_) {
                     auto* ready = GetTokenCombineReadyCounter(params_, gmm2Cursor.expertIdx, gmm2Cursor.tokenIndexInExpert);
+                    const auto required = static_cast<int32_t>(
+                        GetTokenCombineProducerCount(commonConfig_, waveCombineJob_, waveRowCount));
+                    if (HybridProgress(*params_.tilingData) &&
+                        CanPrefetchWave(hasPreparedWave, dispatchPosition.expertIdx, moeExpertPerRank_) &&
+                        AscendC::ReadGmByPassDCache(ready) < required) {
+                        // Only local MTE slots alias a later Dispatch. UDMA reads
+                        // immutable GM rows and is drained once after all waves.
+                        if (rowSequence != 0U) {
+                            DrainCombineRowBuffers(rowSequence, peerBuffers_.rowBufferCount, peerBuffers_.eventBase);
+                        }
+                        timer_.ClearSlice();
+                        timer_.SetWave(static_cast<int64_t>(waveId + 1U));
+                        DispatchNextWave(dispatchPosition);
+                        hasPreparedWave = true;
+                        timer_.SetWave(static_cast<int64_t>(waveId));
+                        timer_.SetSlice(gmm2Cursor.expertIdx, gmm2Cursor.tokenIndexInExpert, waveRowCount);
+                    }
                     {
                         OptimizedAscendTimerWaitScope wait(gmm2AddrInfo.timer, OptimizedAscendTimer::AIV_COMBINE_WAIT);
-                        WaitUntilGmFlagAtLeast(ready, static_cast<int32_t>(
-                            GetTokenCombineProducerCount(commonConfig_, waveCombineJob_, waveRowCount)));
+                        WaitUntilGmFlagAtLeast(ready, required);
                     }
                     postedPeers_ |= SendFlashPeerSlice(
                         commonConfig_, params_, tokenDispatchScratch_.cumsumInfoTensor, waveCombineJob_.jobIndex,
@@ -904,7 +920,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ExpertContext gmm1ExpertContext = CreateExpertContext(commonConfig_);
     ExpertContext gmm2ExpertContext = CreateExpertContext(commonConfig_);
     ExpertContext combineExpertContext = CreateExpertContext(commonConfig_);
-    ExpertContext allCoreCombineExpertContext = CreateExpertContext(commonConfig_);
     int32_t vecSetSyncCom = 0;
     int32_t gmm2TileSequence = 0;
     GmmRuntimeState gmm1RuntimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
@@ -913,10 +928,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ExpertTokenPosition dispatchPosition{};
     ExpertTokenPosition gmm1Cursor{};
     ExpertTokenPosition gmm2Cursor{};
-    ExpertTokenPosition preparedWaveEndPosition{};
     bool hasPreparedWave = false;
     uint32_t combineBeginExpertIndex = 0U;
-    uint32_t allCoreCombineExpertIndex = moeExpertPerRank_;
 
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
@@ -931,10 +944,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             ProcessGmm1Wave(gmm1Cursor, gmm1ExpertContext, gmm1AddrInfo, gmm1RuntimeState);
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
-                waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition);
-                if (waveEndPosition.expertIdx < moeExpertPerRank_) {
+                waveEndPosition = hasPreparedWave ? dispatchPosition : DispatchNextWave(dispatchPosition);
+                // In progress mode, decide whether to pull the next wave at
+                // the first unfinished return. Never defer the current input.
+                if (waveEndPosition.expertIdx < moeExpertPerRank_ && !(peerRows_ && HybridProgress(*params_.tilingData))) {
                     timer_.SetWave(static_cast<int64_t>(gmm1Count + 1U));
-                    preparedWaveEndPosition = DispatchNextWave(dispatchPosition);
+                    DispatchNextWave(dispatchPosition);
                     hasPreparedWave = true;
                 } else {
                     hasPreparedWave = false;
@@ -950,7 +965,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
         timer_.SetWave(static_cast<int64_t>(gmm2Count));
         ProcessGmm2Wave(gmm2Cursor, waveEndPosition, gmm2ExpertContext, gmm2AddrInfo, gmm2RuntimeState,
-                        gmm2TileSequence, allCoreCombineExpertIndex, allCoreCombineExpertContext);
+                        gmm2TileSequence, dispatchPosition, hasPreparedWave, gmm2Count);
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;

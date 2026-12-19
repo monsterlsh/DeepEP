@@ -270,6 +270,7 @@ def check_hybrid_schedule(options, resources, model, routed, queues):
                     routed_bits=4 if routed == "a4w4" else 8)
     expected["hybrid_schedule"] = options.get("hybrid_schedule", 0)
     expected["hybrid_leading"] = int(resources["prepared_bs"] <= 256 and expected["hybrid_schedule"] & 1)
+    expected["hybrid_progress"] = int(resources["prepared_bs"] > 256 and bool(expected["hybrid_schedule"] & 2))
     if not queues or any(schedule.get(k) != v for k, v in expected.items()):
         raise RuntimeError(f"Hybrid schedule mismatch: reserved={queues} expected={expected} actual={schedule}")
     if resources["symmetric_buffer_bytes"] < banks * stride:

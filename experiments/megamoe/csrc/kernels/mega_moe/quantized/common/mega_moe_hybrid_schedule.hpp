@@ -10,6 +10,7 @@
 
 namespace MegaMoeOptimizedImpl {
 constexpr uint8_t HYBRID_LEADING = 1U;
+constexpr uint8_t HYBRID_PROGRESS = 2U;
 
 template <typename Tiling>
 MEGAMOE_HYBRID_INLINE bool ValidHybridSchedule(const Tiling& t)
@@ -22,6 +23,19 @@ template <typename Tiling>
 MEGAMOE_HYBRID_INLINE bool HybridLeading(const Tiling& t)
 {
     return (t.hybridSchedule & HYBRID_LEADING) != 0U && t.bs <= 256U;
+}
+
+template <typename Tiling>
+MEGAMOE_HYBRID_INLINE bool HybridProgress(const Tiling& t)
+{
+    return (t.hybridSchedule & HYBRID_PROGRESS) != 0U && t.bs > 256U;
+}
+
+// Prefetch at most one FP4 wave. A ready slice gets its turn before
+// speculative dispatch, and a stalled slice can never starve dispatch.
+MEGAMOE_HYBRID_INLINE bool CanPrefetchWave(bool prepared, uint32_t nextExpert, uint32_t localExperts)
+{
+    return !prepared && nextExpert < localExperts;
 }
 }  // namespace MegaMoeOptimizedImpl
 

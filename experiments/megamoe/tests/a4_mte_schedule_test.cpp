@@ -108,7 +108,30 @@ int main()
         assert(overlap.gmm2ReadyPtr == base.gmm2ReadyPtr);
         for (auto bs : {1U, 32U, 64U, 128U, 256U, 257U, 512U, 1024U}) {
             hybrid.bs = bs;
-            assert(opt::HybridLeading(hybrid) == (bs <= 256U));
+            for (uint8_t mask = 0; mask < 4; ++mask) {
+                hybrid.hybridSchedule = mask;
+                assert(opt::HybridLeading(hybrid) == (bs <= 256U && (mask & 1)));
+                assert(opt::HybridProgress(hybrid) == (bs > 256U && (mask & 2)));
+            }
+        }
+        // Exhaust ready/stalled choices at each wave. An unprepared input
+        // is pulled on demand. No lookahead may send the same wave twice.
+        const unsigned total = experts / 64;
+        for (unsigned ready = 0; ready < (1U << total); ++ready) {
+            bool prepared = false;
+            unsigned next = 0;
+            for (unsigned wave = 0; wave < total; ++wave) {
+                if (!prepared) ++next;
+                prepared = false;
+                assert(next == wave + 1);
+                if (opt::CanPrefetchWave(prepared, next, total) && !(ready & (1U << wave))) {
+                    ++next;
+                    prepared = true;
+                    assert(!opt::CanPrefetchWave(prepared, next, total));
+                }
+                assert(next <= total);
+            }
+            assert(!prepared && next == total);
         }
         hybrid.peerPutMode = 0;
         assert(!opt::ValidHybridSchedule(hybrid));

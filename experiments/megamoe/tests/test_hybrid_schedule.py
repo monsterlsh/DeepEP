@@ -11,7 +11,7 @@ from deep_ep_experimental.megamoe.benchmark import check_hybrid_schedule, flash_
 @pytest.mark.parametrize("mode", ["a8w4", "a4w4"])
 @pytest.mark.parametrize("experts", [384, 448])
 @pytest.mark.parametrize("early", [False, True])
-@pytest.mark.parametrize("mask", [0, 1])
+@pytest.mark.parametrize("mask", [0, 1, 2, 3])
 def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, early, mask):
     class Group(backend.dist.ProcessGroup):
         def size(self):
@@ -55,11 +55,11 @@ def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, ea
     finally:
         buf.destroy()
     # The bank stride follows capacity even for a later call with a smaller BS.
-    schedule = dict(peer_put=1, hybrid_schedule=mask, hybrid_leading=0, routed_bits=4 if a4 else 8,
+    schedule = dict(peer_put=1, hybrid_schedule=mask, hybrid_leading=0, hybrid_progress=mask >> 1, routed_bits=4 if a4 else 8,
                     combine_banks=1 + early, combine_bank_bytes=60 << 20)
     res = dict(flash_schedule=schedule, prepared_bs=512, max_tokens=1024, symmetric_buffer_bytes=160 << 20)
     check_hybrid_schedule(opts, res, model, mode, True)
-    small = dict(res, prepared_bs=256, flash_schedule=dict(schedule, hybrid_leading=mask & 1))
+    small = dict(res, prepared_bs=256, flash_schedule=dict(schedule, hybrid_leading=mask & 1, hybrid_progress=0))
     check_hybrid_schedule(opts, small, model, mode, True)
     for k, v in schedule.items():
         with pytest.raises(RuntimeError, match="mismatch"):

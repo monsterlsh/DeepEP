@@ -701,10 +701,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             if (dispatchAsync_.pending) PublishDispatch(dispatchWave);
         }
     }
+    const bool independent = ep8Dispatch_ || HybridProgress(*params_.tilingData);
     bool preferCombine = false;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank || hasCompletion) {
-        if (ep8Dispatch_ && dispatchAsync_.pending) {
+        // DispatchDone is distinct from activation and the Combine ring.
+        // Publish only after MTE3, before a FIX consumer can stall progress.
+        if (independent && dispatchAsync_.pending) {
             PublishDispatch(dispatchWave);
         }
         bool progressed = RetireActivation();
@@ -751,7 +754,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             preferCombine = false;
             progressed = true;
         }
-        if (hasDispatch && (ep8Dispatch_ || !combined)) {
+        // One ready return and one dispatch step per turn. Keep activation
+        // and FIX completion ahead of both, including when the last wave drains.
+        if (hasDispatch && (independent || !combined)) {
             if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
                 dispatchGroups = 0U;
                 ++dispatchWave;
