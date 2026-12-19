@@ -440,19 +440,20 @@ def run(args, config, group):
                             combine_transport=options.get("combine_transport", "auto"),
                             peer_queues_reserved=buffer.peer_queues_reserved, early_reduce=buffer.early_reduce)
             (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        (case / "resources.json").write_text(
-            json.dumps(
-                dict(
-                    flash_schedule=buffer.flash_schedule,
-                    workspace_bytes=buffer.workspace_bytes,
-                    symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
-                    prepared_bs=bs,
-                    max_tokens=buffer.num_max_tokens_per_rank,
-                ),
-                indent=2,
-            ),
-            encoding="utf-8",
+        resources = dict(
+            flash_schedule=buffer.flash_schedule,
+            workspace_bytes=buffer.workspace_bytes,
+            symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
+            prepared_bs=bs,
+            max_tokens=buffer.num_max_tokens_per_rank,
         )
+        if getattr(buffer, "_ht_a4_active", False):
+            # HT pulls a packed FP4 row and its E8M0 scales, with separate routing metadata.
+            h = model["hidden"]
+            resources.update(kernel_variant="ht_a4", flash_schedule=dict(
+                routed_bits=4, peer_put=0, row_bytes=h // 2 + h // 32, dispatch_slots=3, combine_banks=2,
+            ))
+        (case / "resources.json").write_text(json.dumps(resources, indent=2), encoding="utf-8")
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
@@ -614,6 +615,10 @@ def run(args, config, group):
 
                 timer_dir.mkdir(parents=True, exist_ok=True)
                 raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
+                if getattr(buffer, "_ht_a4_active", False):
+                    from .ht_timer import export_ht_timer
+
+                    raw_timer = export_ht_timer(raw_timer, timer_dir, rank)
                 raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
                 if backend == "urma":
                     from .urma_trace import export_trace, split_plan_timer

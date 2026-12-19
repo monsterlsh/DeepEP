@@ -141,6 +141,7 @@ class SymmBuffer:
         urma_capable = False
         urma_clos = False
         peer_put = False
+        ht_a4 = False
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -165,6 +166,9 @@ class SymmBuffer:
                     and route_weight_before_quant and not variable_token_counts and activation == "swiglu"
                     and combine_transport != "hybrid"):
                 a4_mte_schedule = 4
+                # Keep custom wave/dispatch settings on the configurable plan.
+                ht_a4 = (not wave_groups and not dispatch_slots and not early_reduce
+                         and hasattr(_extension(), "ht_a4_init") and hasattr(_extension(), "ht_a4_forward"))
             if a4_mte_schedule and (
                 mma_type != "fp4xfp4" or size not in (8, 16, 32) or combine_transport == "hybrid"
                 or (a4_mte_schedule & 4 and num_shared_experts != 1)
@@ -316,6 +320,8 @@ class SymmBuffer:
             session_backend,
             urma_clos,
         )
+        if ht_a4:
+            config += ("ht_a4",)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
@@ -376,7 +382,15 @@ class SymmBuffer:
                         route_weight_before_quant,
                     )
                 )
-            capacity = mte_symm_bytes + urma_symm_bytes
+            if ht_a4:
+                from .ht_a4 import HT_LAYOUT, HtA4
+
+                # The first window retains the original plan and clock mailbox.
+                alignment = 2 << 20
+                mte_symm_bytes = (mte_symm_bytes + alignment - 1) // alignment * alignment
+            capacity = mte_symm_bytes + urma_symm_bytes + (HT_LAYOUT["capacity"] if ht_a4 else 0)
+        self._ht_a4 = None
+        self._ht_a4_active = False
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
@@ -445,16 +459,22 @@ class SymmBuffer:
         if peer_put:
             runtime_kwargs["backend"] = "hybrid"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
-        if early_reduce:
+        if early_reduce or ht_a4:
             error = None
             try:
                 address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
-                ext._init_combine_banks(address, capacity, size, num_experts // size,
-                                        num_max_tokens_per_rank, mma_type == "fp4xfp4")
+                if ht_a4:
+                    self._ht_a4 = HtA4(self, ext, address + mte_symm_bytes)
+                    self._ht_a4_active = True
+                else:
+                    ext._init_combine_banks(address, capacity, size, num_experts // size,
+                                            num_max_tokens_per_rank, mma_type == "fp4xfp4")
             except Exception as failure:
                 error = str(failure) or type(failure).__name__
             try:
                 collective_check(group, "initialize BF16 combine banks", error)
+                if ht_a4:
+                    self._runtime.barrier()
             except BaseException:
                 # A failed constructor leaves nobody to call destroy(). Every
                 # rank sees the same failure and must release the session.
@@ -599,7 +619,8 @@ class SymmBuffer:
                 plan_max_tokens = self.num_max_tokens_per_rank
             else:
                 symm_addr = base_address
-                symm_bytes = self._mte_symm_bytes if self._urma_capable else runtime.native.capacity
+                symm_bytes = (self._mte_symm_bytes if self._urma_capable or self._ht_a4 is not None
+                              else runtime.native.capacity)
                 plan_max_tokens = min(
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
@@ -747,6 +768,8 @@ class SymmBuffer:
 
     @property
     def last_launched_backend(self) -> str:
+        if self._ht_a4_active and self._ht_a4.packed is not None:
+            return "mte_optimized"
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
@@ -885,6 +908,8 @@ class SymmBuffer:
             if hasattr(self, "_graph_plans"):
                 self._graph_plans.clear()
             self._runtime.close()
+            self._ht_a4 = None
+            self._ht_a4_active = False
             self._shared_workspace = None
             self._mte_context = None
             self.x = self.x_sf = self.x_fp4 = self.x_fp4_sf = self.topk_idx = self.topk_weights = None
@@ -1565,7 +1590,14 @@ def _run(
                 force_s0_mte=force_s0_mte,
                 shared_intermediate=call_shared_i,
             )
-            if urma:
+            b._ht_a4_active = (native_a4 and b._ht_a4 is not None and not urma and not replay_active
+                               and rms_weight is None and activation_clamp is not None)
+            if b._ht_a4_active:
+                result = b._ht_a4.forward(
+                    b, data.shape[0], (w1, s1, w2, s2, sw1, ss1, sw2, ss2),
+                    out, timer, encoded_clamp, capturing,
+                )
+            elif urma:
                 if tiled and routed_owner is None:
                     w1, s1 = l1_weights.select_legacy(True, runtime.stream, capturing=capturing)
                     w2, s2 = l2_weights.select_legacy(True, runtime.stream, capturing=capturing)

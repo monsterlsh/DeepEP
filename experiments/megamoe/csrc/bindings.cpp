@@ -9,6 +9,9 @@
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
+#ifdef DEEPEP_MEGAMOE_HT_A4
+#include "ht_binding.hpp"
+#endif
 
 namespace py = pybind11;
 
@@ -17,6 +20,13 @@ PYBIND11_MODULE(_C, module)
     module.attr("api_protocol") = 10;
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
+#ifdef DEEPEP_MEGAMOE_HT_A4
+    module.def("ht_a4_init", &deepep::megamoe::ht_a4_init, py::arg("example"), py::arg("address"),
+               py::arg("capacity"), py::arg("rank"));
+    module.def("ht_a4_forward", &deepep::megamoe::ht_a4_forward, py::arg("buffer"), py::arg("offsets"),
+               py::arg("rank"), py::arg("bs"), py::arg("weights"), py::arg("out"), py::arg("counts"),
+               py::arg("timer"), py::arg("clamp"));
+#endif
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),
                py::arg("ascend_home") = "");
     using deepep::megamoe::Plan;
