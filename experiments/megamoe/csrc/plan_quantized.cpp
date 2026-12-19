@@ -298,6 +298,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             wave_groups, dispatch_slots, external_shared_experts, a4_mte_schedule, hybrid_schedule);
         workspace_bytes = is_a4w4 ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
+        hybrid_schedule_ = hybrid_schedule;
     }
     TORCH_CHECK(!requires_optimized_ || optimized_available(),
                 "This MegaMoE mode requires a symmetric buffer sized for the optimized kernel");

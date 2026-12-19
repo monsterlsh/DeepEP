@@ -24,6 +24,7 @@
 #include "common/mega_moe_types.hpp"
 #include "common/mega_moe_workspace.hpp"
 #include "common/mega_moe_a4_mte_schedule.hpp"
+#include "common/mega_moe_hybrid_schedule.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "common/ascend_timer_v2_device.hpp"
 #include "common/aiv1_async_events.hpp"
@@ -114,6 +115,11 @@ private:
     __aicore__ inline bool UseRowCombine() const
     {
         return A4W4 && (peerRows_ || (a4MteSchedule_ & A4_MTE_FULL_ROWS) != 0U);
+    }
+    __aicore__ inline bool DeferPeerQuiet() const
+    {
+        // Uniform on all AIVs, including owners with no queue or no posted rows.
+        return A4W4 && peerRows_ && HybridQuietOverlap(*params_.tilingData);
     }
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
@@ -827,14 +833,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                         timer_.SetWave(static_cast<int64_t>(waveId));
                         timer_.SetSlice(gmm2Cursor.expertIdx, gmm2Cursor.tokenIndexInExpert, waveRowCount);
                     }
-                    {
-                        OptimizedAscendTimerWaitScope wait(gmm2AddrInfo.timer, OptimizedAscendTimer::AIV_COMBINE_WAIT);
-                        WaitUntilGmFlagAtLeast(ready, required);
-                    }
+                    // Keep every wave cursor and producer count intact. In
+                    // BS32 decode the two real peer intervals decide whether
+                    // this AIV1 needs to consume the counter at all.
+                    const bool deferReady = HybridSkipEmpty(*params_.tilingData);
+                    if (!deferReady) WaitFlashSliceReady(ready, required, timer_);
                     postedPeers_ |= SendFlashPeerSlice(
                         commonConfig_, params_, tokenDispatchScratch_.cumsumInfoTensor, waveCombineJob_.jobIndex,
                         queueMask_, gmm2Cursor.expertIdx, static_cast<uint32_t>(gmm2Cursor.globalTokenIndex),
-                        waveRowCount, peerBuffers_, waveCombineScratch_, rowSequence, timer_);
+                        waveRowCount, peerBuffers_, waveCombineScratch_, rowSequence, timer_,
+                        deferReady ? ready : nullptr, required);
                 } else {
                     // EP8/16/32 partition the rows before waiting, so workers
                     // without a row can proceed. Reuse both slots across slices.
@@ -985,8 +993,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     gmm1PingPongIdx_ = 0;
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
     if constexpr (A4W4 && g_coreType == AIV) {
-        // Complete remote writes before the ordinary all-AIV/output handshake.
-        if (postedPeers_ != 0U) QuietFlashPeerQueues(waveCombineJob_.jobIndex, postedPeers_, timer_);
+        if (!DeferPeerQuiet() && postedPeers_ != 0U)
+            QuietFlashPeerQueues(waveCombineJob_.jobIndex, postedPeers_, timer_);
     }
     ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
 }
@@ -1044,8 +1052,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     if constexpr (g_coreType == AIV) {
+        // Always retire local UB users before reuse. Only the remote reads
+        // of immutable routed GMM2 rows can outlive this point.
         PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
+        if (!DeferPeerQuiet()) SyncAll<true>();
     }
 
     if (sharedExpertNum_ > 0) {
@@ -1111,8 +1121,17 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
         const bool traceReduce = timer_.Enabled() && params_.tilingData->earlyReduce != 0U;
         if (traceReduce) timer_.Start(OptimizedAscendTimer::AIV_EARLY_REDUCE);
-        const uint32_t completed = ReduceReadyPrefix(tokenUnpermuteConfig_, commonConfig_, params_);
-        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_EARLY_REDUCE, completed);
+        const auto completed = ReduceReadyPrefix(tokenUnpermuteConfig_, commonConfig_, params_);
+        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_EARLY_REDUCE, completed.count);
+        if (DeferPeerQuiet()) {
+            // Only sentinel-checked work may run while writes are outstanding.
+            // The original AIV1 owns both QPs. Output epoch senders are mapped
+            // differently, so every AIV rendezvous must follow all owner quiets.
+            if (postedPeers_ != 0U)
+                QuietFlashPeerQueues(waveCombineJob_.jobIndex, postedPeers_, timer_);
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+        }
         timer_.Start(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
         timer_.End(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);

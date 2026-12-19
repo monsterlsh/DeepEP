@@ -102,10 +102,11 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
-    t.hybridSchedule = static_cast<uint8_t>(hybrid_schedule);
-    TORCH_CHECK(!hybrid_schedule || (hybrid_schedule <= (optimized::HYBRID_LEADING | optimized::HYBRID_PROGRESS) &&
+    TORCH_CHECK(!hybrid_schedule || (hybrid_schedule <= optimized::HYBRID_ALL &&
                 optimized::ValidHybridSchedule(t) && is_a8w4 && shared_experts == 1 && !a4_mte_schedule),
                 "Hybrid tuning requires the dedicated EP64 S1 Flash plan with eight ranks per node");
+    t.hybridSchedule = static_cast<uint8_t>(hybrid_schedule & (optimized::HYBRID_LEADING | optimized::HYBRID_PROGRESS));
+    t.hybridFeatures = optimized::SelectHybridFeatures(t, is_a4w4, hybrid_schedule);
     t.a4MteSchedule = static_cast<uint8_t>(a4_mte_schedule);
     TORCH_CHECK(a4_mte_schedule == optimized::SelectA4MteSchedule(t),
                 "Unsupported A4 MTE schedule for this shape, transport or AIC/AIV topology");
@@ -160,7 +161,10 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     return {{"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
             {"ub_capacity_bytes", platform_.ub}, {"peer_put", t.peerPutMode},
-            {"hybrid_schedule", t.hybridSchedule}, {"hybrid_leading", optimized::HybridLeading(t)},
+            {"hybrid_schedule", hybrid_schedule_},
+            {"hybrid_effective", t.hybridFeatures | (optimized::HybridLeading(t) ? optimized::HYBRID_LEADING : 0U) |
+                                 (optimized::HybridProgress(t) ? optimized::HYBRID_PROGRESS : 0U)},
+            {"hybrid_leading", optimized::HybridLeading(t)},
             {"hybrid_progress", optimized::HybridProgress(t)},
             {"a4_mte_schedule", t.a4MteSchedule}, {"combine_banks", 1 + t.earlyReduce},
             {"combine_bank_bytes", int64_t(t.numMaxTokensPerRank) * t.topK * t.h * 2},

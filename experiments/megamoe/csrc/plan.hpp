@@ -107,6 +107,7 @@ private:
     PlatformInfo platform_;
     MegaMoeTilingData tiling_{};
     std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
+    uint32_t hybrid_schedule_{0};
     std::unique_ptr<UrmaPlan> urma_plan_;
     torch::Tensor workspace_;
     torch::Tensor context_;

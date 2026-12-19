@@ -1,6 +1,7 @@
 // Exercise the device wave cursor and host/device workspace layout. No DMA is emulated.
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -90,15 +91,83 @@ static void CheckWaves(const std::vector<uint32_t>& counts, uint32_t groups)
     }
 }
 
+static void CheckHybridFeatures(MegaMoeOptimizedTilingData t)
+{
+    const bool seven = t.moeExpertPerRank == 7U;
+    for (bool early : {false, true}) {
+        t.earlyReduce = early;
+        for (uint32_t bs : {32U, 64U, 128U, 256U, 512U, 1024U}) {
+            t.bs = bs;
+            const unsigned a4 = bs == 32 ? 2048U : bs > 256 ? 8192U + (early ? 4096U : 0U) : 0U;
+            const unsigned a8 = bs <= 256 ? 384U : bs == 512 ? (seven ? 9312U : 8288U) :
+                                 8312U + (early ? 4U : 0U) + (seven ? 512U : 0U);
+            for (unsigned mask = 0; mask <= opt::HYBRID_ALL; ++mask) {
+                t.hybridSchedule = mask & 3U;
+                t.hybridFeatures = opt::SelectHybridFeatures(t, false, mask);
+                assert(t.hybridFeatures == (mask & a8));
+                assert(opt::HybridLeading(t) == (bs <= 256 && (mask & 129U)));
+                assert(opt::SecondDispatchGroup(t, 0, 1) == (bs <= 256 && (mask & 128U)));
+                assert(!opt::SecondDispatchGroup(t, 0, 2) && !opt::SecondDispatchGroup(t, 1, 1));
+                assert(opt::HybridProgress(t) == (bs > 256 && (mask & 2U)));
+                assert(opt::SelectHybridFeatures(t, true, mask) == (mask & a4));
+            }
+            // Replay the AIC slice list and the AIV cursor, including a hot
+            // expert spanning multiple waves, partial rows and empty tails.
+            if (bs <= 256) continue;
+            for (unsigned expert = 0; expert < t.moeExpertPerRank; ++expert) {
+                const bool tail = expert + 2 >= t.moeExpertPerRank;
+                const auto policy = opt::SelectDownPolicy(t);
+                auto baseline = t;
+                baseline.hybridFeatures = 0;
+                assert(opt::ProjectionRows(opt::SelectDownPolicy(baseline), expert, t.moeExpertPerRank, 1024) ==
+                       ((bs == 512 ? !seven : tail) ? 256U : 1024U));
+                const unsigned cap = bs == 512 || tail ? 256 : 512;
+                for (unsigned n : {0U, 1U, 255U, 256U, 438U, 439U, 512U, 877U, 878U, 1024U, 2701U}) {
+                    for (unsigned used = 0; used < 4; ++used) {
+                        const auto planned = std::min(n, (4U - used) * 256U);
+                        opt::ExpertTokenPosition pos{expert, 0U, 0U};
+                        uint32_t groups = used;
+                        for (unsigned done = 0; done < planned;) {
+                            const auto fromAic = opt::ProjectionRows(policy, expert, t.moeExpertPerRank, planned - done);
+                            assert(fromAic == std::min(cap, planned - done));
+                            auto prior = groups;
+                            auto cursor = pos;
+                            auto rows = opt::AdvanceExpertTokenPositionInWave<256>(n, 4U, groups, cursor);
+                            auto fromAiv = opt::ProjectionRows(policy, expert, t.moeExpertPerRank, rows);
+                            assert(fromAiv == fromAic);
+                            if (fromAiv < rows) {
+                                groups = prior + fromAiv / 256U;
+                                pos.globalTokenIndex += fromAiv;
+                                pos.tokenIndexInExpert += fromAiv;
+                            } else pos = cursor;
+                            done += fromAic;
+                        }
+                        assert(pos.globalTokenIndex == planned);
+                        assert(groups == used + (planned + 255U) / 256U);
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned world : {8U, 16U, 32U}) {
+        t.epWorldSize = world;
+        assert(!opt::SelectHybridFeatures(t, false, opt::HYBRID_ALL));
+        assert(!opt::SelectHybridFeatures(t, true, opt::HYBRID_ALL));
+    }
+}
+
 int main()
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224);
+    static_assert(offsetof(MegaMoeOptimizedTilingData, hybridFeatures) == 54);
+    static_assert(offsetof(MegaMoeOptimizedTilingData, topoType) == 56);
     std::vector<uint8_t> storage(48U << 20U);
     for (auto experts : {384U, 448U}) {
         auto hybrid = Shape(64, experts, 1);
         hybrid.dispatchRanksPerNode = 8;
         hybrid.mGroupsPerWave = 8;
         hybrid.peerPutMode = 1;
+        CheckHybridFeatures(hybrid);
         const opt::WorkspaceInfo base(storage.data(), &hybrid);
         hybrid.hybridSchedule = opt::HYBRID_LEADING;
         assert(opt::ValidHybridSchedule(hybrid));

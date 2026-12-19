@@ -627,7 +627,8 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
         // 共享 GMM1 采用逐 AIC 完成 flag，与 routed GMM1 的逐 tile 序号相互独立。
         auto* flags = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedGmm1DonePtr);
         if (ep8Prefill_ || (commonConfig_.tokenNum > 512U && commonConfig_.worldSize == 64U &&
-                            commonConfig_.moeExpertPerRank == 6U && commonConfig_.tokenHiddenDim == 5120U)) {
+                            commonConfig_.moeExpertPerRank == 6U && commonConfig_.tokenHiddenDim == 5120U) ||
+            (params_.tilingData->hybridFeatures & HYBRID_SHARED_SCAN)) {
             if (!SharedLinesReady(flags, cursor.confirmed)) return false;
         } else {
         for (uint32_t core = 0U; core < blockNum_; ++core) {
@@ -695,7 +696,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
 
         if constexpr (g_coreType == AIC || COMBINE_NO_QUANT != COMBINE_NO_QUANT) {
             // Only AIC consumes shared activation, whose K tiles may come from any AIV1.
-            if (commonConfig_.tokenNum > 512U && commonConfig_.worldSize == 64U && commonConfig_.moeExpertPerRank == 6U && commonConfig_.tokenHiddenDim == 5120U) {
+            if ((commonConfig_.tokenNum > 512U && commonConfig_.worldSize == 64U &&
+                 commonConfig_.moeExpertPerRank == 6U && commonConfig_.tokenHiddenDim == 5120U) ||
+                (params_.tilingData->hybridFeatures & HYBRID_SHARED_SCAN)) {
             uint32_t confirmed = 0U;
             auto* slots = reinterpret_cast<__gm__ int32_t*>(workspace.flagSharedActivationDonePtr);
             if (!SharedLinesReady(slots, confirmed)) {
@@ -944,8 +947,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
         const bool traceReduce = timer_.Enabled() && params_.tilingData->earlyReduce != 0U;
         if (traceReduce) timer_.Start(OptimizedAscendTimer::AIV_EARLY_REDUCE);
-        const uint32_t completed = ReduceReadyPrefix(tokenUnpermuteConfig_, commonConfig_, params_);
-        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_EARLY_REDUCE, completed);
+        const auto completed = ReduceReadyPrefix(tokenUnpermuteConfig_, commonConfig_, params_);
+        if (traceReduce) timer_.End(OptimizedAscendTimer::AIV_EARLY_REDUCE, completed.count);
         timer_.Start(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         if (peerExport_) {
             // Readers of epoch zero may still be active, so publish

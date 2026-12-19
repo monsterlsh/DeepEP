@@ -96,6 +96,8 @@ struct OptimizedAscendTimerDevice {
     void StartSpan(int) {}
     void EndSpan(int) {}
 };
+struct OptimizedAscendTimerWaitScope { OptimizedAscendTimerWaitScope(OptimizedAscendTimerDevice*, int) {} };
+void WaitUntilGmFlagAtLeast(int32_t* ready, int32_t required) { assert(*ready >= required); }
 struct OptimizedAscendTimerTileScope {
     OptimizedAscendTimerTileScope(OptimizedAscendTimerDevice* t, int type, uint32_t, uint32_t n, uint32_t rows)
     {

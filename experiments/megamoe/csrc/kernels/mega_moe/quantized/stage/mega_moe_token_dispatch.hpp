@@ -20,6 +20,8 @@
 
 #include "mega_moe_dispatch_dma.hpp"
 #include "../../stage/mega_moe_count_arrival.hpp"
+#include "../common/mega_moe_hybrid_prefix.hpp"
+#include "../common/mega_moe_hybrid_schedule.hpp"
 #include "../common/strided_row_owner.hpp"
 
 namespace MegaMoeOptimizedImpl {
@@ -549,6 +551,33 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
         LocalTensor<int32_t> snapshot(TPosition::VECCALC, stagingAddr, wireWords);
         GlobalTensor<int32_t> global;
         global.SetGlobalBuffer(wire);
+        if (HybridPrefix(*params.tilingData) && FlashCompactPair(params.tilingData) &&
+            common.worldSize == hybrid_prefix::Ranks && stride == hybrid_prefix::Stride) {
+            // The snapshot stays resident until this loop completes. Reread
+            // one complete source only if all other sources passed every
+            // epoch check. Always validate all real slots again before use.
+            uint32_t status = 0U;
+            do {
+                const auto next = hybrid_prefix::NextRead(status);
+                SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+                DataCopyPad(snapshot[next.offset], global[next.offset],
+                            {1U, static_cast<uint32_t>(next.words * sizeof(int32_t)), 0U, 0U, 0U},
+                            {false, 0U, 0U, 0U});
+                SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+                asc_vf_call<MegaMoeImpl::CheckTransposeFlashSourcesVF>(
+                    reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(scratch.expertTokenNumsOutTensor.GetPhyAddr()),
+                    common.moeExpertPerRank, expectedEpoch);
+                SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+                status = static_cast<uint32_t>(scratch.expertTokenNumsOutTensor.GetValue(0));
+                if (status != 0U) {
+                    const int64_t start = AscendC::GetSystemCycle();
+                    while (AscendC::GetSystemCycle() - start < GM_FLAG_POLL_BACKOFF_CYCLES) {}
+                }
+            } while (status != 0U);
+            return;
+        }
         uint32_t stale = 0;
         do {
             SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID2>();

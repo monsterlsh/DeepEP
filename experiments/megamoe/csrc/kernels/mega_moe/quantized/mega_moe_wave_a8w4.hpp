@@ -93,6 +93,7 @@ private:
     static constexpr bool ASYNC_GMM1 = true;
     // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
     bool reverseDown_ = false;
+    DownPolicy downPolicy_ = DownPolicy::Whole;
 
     using Gmm1Config = GmmKernel::Config<true, QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                          QuantScaleOutType, false, false, false, true, FuseGateUp>;
@@ -182,6 +183,7 @@ private:
             commonConfig_.tokenNum > 1024U ||
             (commonConfig_.moeExpertPerRank != 6U && commonConfig_.moeExpertPerRank != 7U)) return;
         const uint32_t bs = commonConfig_.tokenNum;
+        downPolicy_ = SelectDownPolicy(*params_.tilingData);
         // With seven experts and two 256-row panels, reverse the down
         // owner order so its remainder avoids the shared projection's head.
         // Both the FIX producer and the completion cursor use this mapping.
@@ -251,15 +253,9 @@ private:
 
     // Split medium batches and only the tail of large batches without changing GMM1 waves.
     // AIC, AIV0, FIX and Combine must use the same 256-aligned boundary.
-    __aicore__ inline bool CutLastProjection(uint32_t expert, uint32_t rows) const
+    __aicore__ inline uint32_t DownRows(uint32_t expert, uint32_t rows) const
     {
-        return rows > GMM1_TILE_M && (commonConfig_.tokenNum <= 512U ?
-            commonConfig_.moeExpertPerRank == 6U : expert + 2U >= commonConfig_.moeExpertPerRank) &&
-            !computeReplay_ && commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
-            commonConfig_.tokenNum > 256U && commonConfig_.tokenNum <= 1024U &&
-            sharedExpertNum_ == 1U && params_.tilingData->topK == 6U && params_.tilingData->hiddenDim == 4608U &&
-            params_.tilingData->variableTokenCounts == 0U && gmmExecutionConfig_.blockJob.totalJobs == 32U &&
-            (commonConfig_.moeExpertPerRank == 6U || commonConfig_.moeExpertPerRank == 7U);
+        return ProjectionRows(downPolicy_, expert, commonConfig_.moeExpertPerRank, rows);
     }
     __aicore__ inline bool NextAivSlice(AivTaskCursor& cursor, AivTaskKind kind);
     __aicore__ inline bool TryRunReadyActivation(AivTaskCursor& cursor, int32_t& readySequence);
@@ -324,7 +320,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
         gmmAddrInfo, expertContext, slice.rowStartInExpert, gmm1TilesPerMGroup);
     gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
     gmmAddrInfo.gmm1AsyncCompletion = ASYNC_GMM1;
-    gmmAddrInfo.prefetchWeightScale = ep8Prefill_ && FuseGateUp;
+    gmmAddrInfo.prefetchWeightScale = FuseGateUp &&
+        (ep8Prefill_ || (params_.tilingData->hybridFeatures & HYBRID_PREFETCH_G1));
     if (computeReplay_) {
         // 输入已在 priming 中完成；本次没有 Dispatch producer，不能等待其被清零的 flag。
         gmmAddrInfo.dispatchToGmm1Flag = nullptr;
@@ -363,18 +360,22 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
     // the full wave for compute and activation scheduling.
     // Cap the planner itself: one hot expert may otherwise consume the
     // entire wave before the leading-group limit below is consulted.
-    const uint32_t issueLimit = commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
+    const bool leading = commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
         (commonConfig_.tokenNum > 256U || HybridLeading(*params_.tilingData)) &&
         commonConfig_.tokenNum <= 1024U && position.globalTokenIndex == 0
-        && sharedExpertNum_ == 1U && params_.tilingData->topK == 6U
-        ? waveMGroupCount + 1U : mGroupsPerWave_;
+        && sharedExpertNum_ == 1U && params_.tilingData->topK == 6U;
+    // Two 18-tile groups can occupy all 32 cubes. Return to activation
+    // once after those two releases, then coalesce the remaining DMA.
+    const bool second = SecondDispatchGroup(*params_.tilingData, waveId, waveMGroupCount);
+    const uint32_t issueLimit = leading || second ? waveMGroupCount + 1U : mGroupsPerWave_;
     ExpertTokenRange range = PlanAivRange(issueLimit,
         waveMGroupCount, position);
     // Decode: partition one wave, not each tiny expert. The range helper still publishes
     // ready for each owned expert after its MTE3 completes. Other AIV1 work stays in wave order.
     if (commonConfig_.worldSize == 64U && commonConfig_.tokenNum <= 256U &&
         params_.tilingData->topK == 6U && sharedExpertNum_ == 1U) {
-        const uint32_t target = position.globalTokenIndex == 0U ? LeadingDispatchGroups() : mGroupsPerWave_;
+        const uint32_t target = second ? issueLimit :
+            (position.globalTokenIndex == 0U ? LeadingDispatchGroups() : mGroupsPerWave_);
         while (range.end.expertIdx < commonConfig_.moeExpertPerRank && waveMGroupCount < target) {
             const auto next = PlanAivRange(mGroupsPerWave_, waveMGroupCount, range.end);
             range.end = next.end;
@@ -465,15 +466,16 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextAiv
         }
         const uint32_t previousGroups = cursor.mGroups;
         cursor.slice = PlanAivRange(mGroupsPerWave_, cursor.mGroups, cursor.position);
-        if (!activation && CutLastProjection(cursor.slice.begin.expertIdx,
-             static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex))) {
+        const uint32_t planned = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex -
+                                                        cursor.slice.begin.globalTokenIndex);
+        const uint32_t rows = activation ? planned : DownRows(cursor.slice.begin.expertIdx, planned);
+        if (rows < planned) {
             cursor.slice.end = cursor.slice.begin;
-            cursor.slice.end.tokenIndexInExpert += GMM1_TILE_M;
-            cursor.slice.end.globalTokenIndex += GMM1_TILE_M;
-            cursor.mGroups = previousGroups + 1U;
+            cursor.slice.end.tokenIndexInExpert += rows;
+            cursor.slice.end.globalTokenIndex += rows;
+            cursor.mGroups = previousGroups + rows / GMM1_TILE_M;
         }
         cursor.position = cursor.slice.end;
-        uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex);
         if (rows == 0U) {
             continue;
         }
@@ -813,7 +815,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
         uint32_t offset = 0U;
         while (offset < original.rowCount) {
             const uint32_t left = original.rowCount - offset;
-            const uint32_t count = CutLastProjection(expertIdx, left) ? GMM1_TILE_M : left;
+            const uint32_t count = DownRows(expertIdx, left);
             const ExpertSlice slice{expertIdx, original.rowStartInExpert + offset, count,
                                     original.globalRowStart + offset};
             offset += count;
@@ -960,7 +962,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     ExpertContext gmm2ExpertContext = CreateExpertContext(commonConfig_);
     GMMAddrInfo gmm1AddrInfo{};
     GMMAddrInfo gmm2AddrInfo{};
-    gmm2AddrInfo.prefetchWeightScale = ep8Prefill_;
+    gmm2AddrInfo.prefetchWeightScale = ep8Prefill_ || (params_.tilingData->hybridFeatures & HYBRID_PREFETCH_G2);
 
     // 两阶段各自跨专家、跨 Wave 轮转。GMM1 从物理核 0 正向分配，
     // GMM2同向分配；完成发布使用同一个方向常量。

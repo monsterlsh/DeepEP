@@ -1,17 +1,20 @@
 """CPU verification of the opt-in EP64 path, before measuring a single launch."""
+import json
 from unittest.mock import Mock
 
 import pytest
 
 from api_test_support import quantized_backend as backend
 from deep_ep_experimental.megamoe import api, backend as policy
-from deep_ep_experimental.megamoe.benchmark import check_hybrid_schedule, flash_options
+from deep_ep_experimental.megamoe.benchmark import check_hybrid_schedule, flash_options, load_config
+from deep_ep_experimental.megamoe.hybrid_cases import cases, main
+from deep_ep_experimental.megamoe.hybrid_schedule import ALL, Hybrid, effective_schedule
 
 
 @pytest.mark.parametrize("mode", ["a8w4", "a4w4"])
 @pytest.mark.parametrize("experts", [384, 448])
 @pytest.mark.parametrize("early", [False, True])
-@pytest.mark.parametrize("mask", [0, 1, 2, 3])
+@pytest.mark.parametrize("mask", [0, 1, 2, 3, 256, ALL])
 def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, early, mask):
     class Group(backend.dist.ProcessGroup):
         def size(self):
@@ -55,11 +58,15 @@ def test_hybrid_banks_and_queue_lifetime(backend, monkeypatch, mode, experts, ea
     finally:
         buf.destroy()
     # The bank stride follows capacity even for a later call with a smaller BS.
-    schedule = dict(peer_put=1, hybrid_schedule=mask, hybrid_leading=0, hybrid_progress=mask >> 1, routed_bits=4 if a4 else 8,
+    active = effective_schedule(mask, mode, experts, 512, early)
+    schedule = dict(peer_put=1, hybrid_schedule=mask, hybrid_effective=active, hybrid_leading=0,
+                    hybrid_progress=int(bool(mask & 2)), routed_bits=4 if a4 else 8,
                     combine_banks=1 + early, combine_bank_bytes=60 << 20)
     res = dict(flash_schedule=schedule, prepared_bs=512, max_tokens=1024, symmetric_buffer_bytes=160 << 20)
     check_hybrid_schedule(opts, res, model, mode, True)
-    small = dict(res, prepared_bs=256, flash_schedule=dict(schedule, hybrid_leading=mask & 1, hybrid_progress=0))
+    enabled = effective_schedule(mask, mode, experts, 256, early)
+    small = dict(res, prepared_bs=256, flash_schedule=dict(schedule, hybrid_effective=enabled,
+                                                          hybrid_leading=enabled & 1, hybrid_progress=0))
     check_hybrid_schedule(opts, small, model, mode, True)
     for k, v in schedule.items():
         with pytest.raises(RuntimeError, match="mismatch"):
@@ -83,3 +90,37 @@ def test_no_hybrid_schedule_on_other_paths(backend, monkeypatch, world):
         api.SymmBuffer(Group(), 384, 1024, 6, 5120, 2304, ranks_per_node=8, num_shared_experts=1,
                        route_weight_before_quant=True, combine_transport="mte" if world == 64 else "hybrid",
                        hybrid_schedule=1)
+
+
+def test_performance_profiles(tmp_path):
+    out = tmp_path / "matrix"
+    main(["--output-dir", str(out)])
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert len(manifest) == len({row["case"] for row in manifest}) == 72
+    assert sum(row["trace"] for row in manifest) == 6
+    assert sum(row["same_as"] is not None for row in manifest) == 6
+    for row in manifest:
+        config = load_config(out / row["config_file"])
+        mode = config["numerics"].split("-")[1]
+        options = flash_options(config, 64, mode)
+        bs, = config["bs_values"]
+        trace = mode == "a8w4" and bs == 1024
+        assert all((arg in row["args"]) == trace for arg in ("--timer", "--measure-timer", "--timer-ranks", "0-63"))
+        assert config["iters"] == (30 if trace else 60)
+        assert options["hybrid_schedule"] == {"base": 0, "p20": 3, "full": ALL}[row["profile"]]
+        assert options["early_reduce"] == (row["profile"] != "base")
+        assert row["hybrid_effective"] == sum(Hybrid[name] for name in row["features"])
+
+
+def test_single_factor():
+    assert ALL == 16383
+    for row in cases(Hybrid.LEADING | Hybrid.PREFETCH_G2, early=False):
+        if row["profile"] == "full":
+            assert not set(row["features"]) & {"LEADING", "INTERLEAVE", "PREFETCH_G2", "WINDOW", "QUIET_OVERLAP"}
+    assert effective_schedule(256, "a8w4", 384, 256, False) == 256
+    assert effective_schedule(128, "a8w4", 448, 128, False) == 129
+    assert effective_schedule(ALL, "a4w4", 448, 32, True) == 2049
+    assert effective_schedule(ALL, "a4w4", 384, 512, True) == 12290
+    assert effective_schedule(ALL, "a8w4", 448, 512, True) == 9314
+    assert effective_schedule(ALL, "a8w4", 384, 1024, True) == 8318
+    assert effective_schedule(ALL, "a8w4", 448, 1024, False) == 8826

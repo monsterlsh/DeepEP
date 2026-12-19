@@ -13,6 +13,7 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_UNPERMUTE_H
 
 #include "../../common/mega_moe_mxfp8_utils.hpp"
+#include "../common/mega_moe_hybrid_schedule.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "mega_moe_unpermute_fused.hpp"
 #include "mega_moe_sentinel.hpp"
@@ -38,6 +39,20 @@ struct TokenUnpermuteScratch {
     LocalTensor<bfloat16_t> bf16ScaleTensor;
     LocalTensor<bfloat16_t> topKWeightsBf16Tensor;
 };
+
+// A zero mask denotes a contiguous prefix. Otherwise bits are relative to
+// the original AIV range, including when the first token is still missing.
+struct EarlyReduction {
+    uint32_t count = 0U;
+    uint32_t mask = 0U;
+};
+
+constexpr uint32_t HYBRID_WINDOW_ROWS = 16U;
+
+__aicore__ inline bool ReducedToken(uint32_t mask, uint32_t local)
+{
+    return mask != 0U && ((mask >> local) & 1U) != 0U;
+}
 
 // 加载并转换一批 top-k 权重。
 template <typename TopkWeightsType>
@@ -199,7 +214,7 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common, const Params& params,
     TokenUnpermuteScratch& scratch, const MegaMoeUnpermuteBufferConfig& bufferConfig,
     const GlobalTensor<bfloat16_t>& expandedX, GlobalTensor<bfloat16_t>& output, int32_t jobOffset,
-    int32_t batchTokenOffset, int32_t batchTokenCount, TEventID outputBufferEvent)
+    int32_t batchTokenOffset, int32_t batchTokenCount, TEventID outputBufferEvent, uint32_t completedMask)
 {
     {
         LoadTokenUnpermuteWeights<TopkWeightsType>(common, params, scratch, jobOffset, batchTokenOffset,
@@ -209,6 +224,7 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
+        if (ReducedToken(completedMask, batchTokenOffset + localIdx)) continue;
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
         AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, params, scratch, tokenIdx,
                                                                        localIdx, expandedX, bufferConfig);
@@ -275,13 +291,72 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 }
 
 #if defined(__DAV_C310__)
+// Keep event 2 available for the weight batch. MTE3 releases each slot
+// only after writing its output, including the drain of a partial ring.
+__aicore__ inline TEventID TripleSlotEvent(uint32_t slot)
+{
+    return slot == 2U ? EVENT_ID3 : static_cast<TEventID>(slot);
+}
+
+template <uint32_t Gmm1TileM>
+__aicore__ inline void TripleTokenUnpermute(const MoeStageCommonConfig& common, const Params& params,
+                                            TokenUnpermuteScratch& scratch, const WorkRange& range,
+                                            const GlobalTensor<bfloat16_t>& input, GlobalTensor<bfloat16_t>& output,
+                                            uint32_t completedMask)
+{
+    constexpr uint32_t H = 5120U, K = 6U, slotElements = (K + 1U) * H;
+    LocalTensor<bfloat16_t> packed(TPosition::VECCALC, 0U, 3U * slotElements);
+    GlobalTensor<bfloat16_t> shared;
+    shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    const bool preweighted = HybridPreweighted(*params.tilingData);
+    if (!preweighted) LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, 0U, range.count);
+    WaitForSharedExpertResult<Gmm1TileM>(common, params, range.start / Gmm1TileM, 0U);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+    uint32_t next = 0U, issued = 0U, consumed = 0U;
+    for (uint32_t local = 0U; local < range.count; ++local) {
+        if (ReducedToken(completedMask, local)) continue;
+        // Fill ahead before the first VF, then replenish the oldest slot.
+        // Skipped tokens consume neither a slot nor a pipeline event.
+        while (issued - consumed < 3U && next < range.count) {
+            const uint32_t row = next++;
+            if (ReducedToken(completedMask, row)) continue;
+            const uint32_t token = range.start + row;
+            const uint32_t slot = issued++ % 3U;
+            const auto event = TripleSlotEvent(slot);
+            auto tile = packed[slot * slotElements];
+            WaitFlag<HardEvent::MTE3_MTE2>(event);
+            DataCopy(tile, input[token * K * H], K * H);
+            DataCopy(tile[K * H], shared[token * H], H);
+            SetFlag<HardEvent::MTE2_V>(event);
+        }
+        const uint32_t slot = consumed++ % 3U;
+        const auto event = TripleSlotEvent(slot);
+        auto tile = packed[slot * slotElements];
+        WaitFlag<HardEvent::MTE2_V>(event);
+        auto* data = reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr());
+        auto* weights = reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr());
+        if (preweighted) WeightedUnpermuteVf<true, true>(data, weights, K, H);
+        else WeightedUnpermuteVf<true>(data, weights + local * K, K, H);
+        SetFlag<HardEvent::V_MTE3>(event);
+        WaitFlag<HardEvent::V_MTE3>(event);
+        DataCopy(output[(range.start + local) * H], tile, H);
+        SetFlag<HardEvent::MTE3_MTE2>(event);
+    }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+}
+
 // 仅复用host已经批准的dataRes/dataResFp32前缀，不侵占其后的top-k权重区。
 // 同一token的top-k结果在GM连续，以一次2D搬运收集；两个槽分别由MTE3归还。
 template <bool HasSharedOutput, uint32_t Gmm1TileM>
 __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common, const Params& params,
                                               TokenUnpermuteScratch& scratch,
                                               const MegaMoeUnpermuteBufferConfig& buffers, const WorkRange& range,
-                                              const GlobalTensor<bfloat16_t>& input, GlobalTensor<bfloat16_t>& output)
+                                              const GlobalTensor<bfloat16_t>& input, GlobalTensor<bfloat16_t>& output,
+                                              EarlyReduction completed = {})
 {
     const uint32_t prefixBytes = (buffers.inputBufferCount + 1U) * (buffers.bf16SlotElementCount * sizeof(bfloat16_t) +
                                                                     buffers.fp32SlotElementCount * sizeof(float));
@@ -296,6 +371,18 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
         return false;
     }
     const uint32_t slotElements = rowsPerToken * chunk;
+    if constexpr (HasSharedOutput) {
+        // One approved weight batch and one shared group must cover all
+        // three full-width slots. Smaller UB plans keep the two-slot path.
+        if (HybridTriple(*params.tilingData) && common.tokenHiddenDim == 5120U && common.topK == 6U &&
+            range.count <= HYBRID_WINDOW_ROWS && range.count - completed.count >= 3U &&
+            range.count <= static_cast<uint32_t>(buffers.tokensPerBatch) &&
+            range.start / Gmm1TileM == (range.start + range.count - 1U) / Gmm1TileM &&
+            prefixBytes >= 3U * rowsPerToken * common.tokenHiddenDim * sizeof(bfloat16_t)) {
+            TripleTokenUnpermute<Gmm1TileM>(common, params, scratch, range, input, output, completed.mask);
+            return true;
+        }
+    }
     LocalTensor<bfloat16_t> packed(TPosition::VECCALC, 0U, 2U * slotElements);
     GlobalTensor<bfloat16_t> sharedResult;
     uint32_t lastSharedGroup = ~uint32_t{0};
@@ -305,10 +392,14 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     uint32_t sequence = 0U;
+    const bool preweighted = HasSharedOutput && HybridPreweighted(*params.tilingData);
     for (uint32_t batch = 0; batch < range.count; batch += buffers.tokensPerBatch) {
         const uint32_t count = Min(static_cast<uint32_t>(buffers.tokensPerBatch), range.count - batch);
-        LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
+        if (!preweighted) LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
         for (uint32_t local = 0; local < count; ++local) {
+            if constexpr (HasSharedOutput) {
+                if (ReducedToken(completed.mask, batch + local)) continue;
+            }
             const uint64_t token = range.start + batch + local;
             if constexpr (HasSharedOutput) {
                 const uint32_t group = token / Gmm1TileM;
@@ -335,10 +426,10 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 }
                 SetFlag<HardEvent::MTE2_V>(event);
                 WaitFlag<HardEvent::MTE2_V>(event);
-                WeightedUnpermuteVf<HasSharedOutput>(
-                    reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK,
-                    common.topK, columns);
+                auto* data = reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr());
+                auto* weights = reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr());
+                if (preweighted) WeightedUnpermuteVf<true, true>(data, weights, common.topK, columns);
+                else WeightedUnpermuteVf<HasSharedOutput>(data, weights + local * common.topK, common.topK, columns);
                 SetFlag<HardEvent::V_MTE3>(event);
                 WaitFlag<HardEvent::V_MTE3>(event);
                 DataCopy(output[token * common.tokenHiddenDim + channel], tile, columns);
@@ -371,10 +462,11 @@ __aicore__ inline void SelectCombineBank(PeermemInfo& mem, const MegaMoeOptimize
 #if defined(__DAV_C310__)
 // The Flash plan guarantees H5120/K6, pre-quant weighting and at most one
 // shared expert. Both sides of the output handshake use the same RMS order.
-template <bool CheckReady, bool Normalize>
-__aicore__ inline uint32_t ReduceFlashRows(const WorkRange& range, const MoeStageCommonConfig& common,
-                                           const Params& params)
+template <bool CheckReady, bool Normalize, bool Window = false>
+__aicore__ inline EarlyReduction ReduceFlashRows(const WorkRange& range, const MoeStageCommonConfig& common,
+                                                const Params& params)
 {
+    static_assert(!Window || (CheckReady && !Normalize));
     constexpr uint32_t H = 5120U, K = 6U, rows = H * K;
     constexpr uint32_t offset = (K + 1U) * H * sizeof(bfloat16_t);
     constexpr uint32_t weightOffset = offset + 256U;
@@ -392,13 +484,27 @@ __aicore__ inline uint32_t ReduceFlashRows(const WorkRange& range, const MoeStag
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
     if (common.sharedExpertNum)
         shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    const bool preweighted = HybridPreweighted(*params.tilingData);
     if constexpr (Normalize) {
         rms.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.rmsWeight));
-    } else {
+    } else if (!preweighted) {
         Duplicate(weights, 1.0F, 64U);
     }
     uint32_t lastSharedGroup = ~uint32_t{0};
-    for (uint32_t i = 0; i < range.count; ++i) {
+    EarlyReduction done{};
+    uint32_t consecutiveMisses = 0U;
+    for (uint32_t scan = 0; scan < (Window ? 2U : 1U) * range.count; ++scan) {
+        uint32_t i = scan;
+        if constexpr (Window) {
+            // Cross one gap per run of misses. A full productive pass may
+            // retry up to four holes with the same two-miss cutoff.
+            if (scan >= range.count) {
+                if (!done.count || range.count == done.count || range.count - done.count > 4U) break;
+                if (scan == range.count) consecutiveMisses = 0U;
+                i -= range.count;
+                if (ReducedToken(done.mask, i)) continue;
+            }
+        }
         const uint32_t token = range.start + i;
         const uint32_t group = token / L1_TILE_M_256;
         if (common.sharedExpertNum && group != lastSharedGroup) {
@@ -407,7 +513,10 @@ __aicore__ inline uint32_t ReduceFlashRows(const WorkRange& range, const MoeStag
                     reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr), group);
                 const auto policy = SelectSharedExpertPolicy(
                     params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, 1U, common.tokenNum);
-                if (ReadGmByPassDCache(counter) != static_cast<int32_t>(Ops::Base::CeilDiv(H, policy.gmm2TileN))) return i;
+                if (ReadGmByPassDCache(counter) != static_cast<int32_t>(Ops::Base::CeilDiv(H, policy.gmm2TileN))) {
+                    if constexpr (Window) return done;
+                    return {i, 0U};
+                }
             } else {
                 WaitForSharedExpertResult<L1_TILE_M_256>(common, params, group, 0U);
             }
@@ -424,7 +533,14 @@ __aicore__ inline uint32_t ReduceFlashRows(const WorkRange& range, const MoeStag
         if constexpr (CheckReady) {
             CheckCombineTile(data, rows, reinterpret_cast<__ubuf__ uint32_t*>(pending.GetPhyAddr()));
             SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID0>();
-            if (pending.GetValue(0) != 0U) return i;
+            if (pending.GetValue(0) != 0U) {
+                if constexpr (Window) {
+                    if (++consecutiveMisses == 2U) return done;
+                    SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID0>();
+                    continue;
+                }
+                return {i, 0U};
+            }
         }
         if constexpr (Normalize) {
             auto* sum = reinterpret_cast<__ubuf__ float*>(squares.GetPhyAddr());
@@ -432,30 +548,41 @@ __aicore__ inline uint32_t ReduceFlashRows(const WorkRange& range, const MoeStag
             FlashRmsNormVf<H>(data, reinterpret_cast<__ubuf__ bfloat16_t*>(gamma.GetPhyAddr()), params.rmsEps, sum);
         } else {
             auto* w = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr());
-            if (common.sharedExpertNum) WeightedUnpermuteVf<true>(data, w, K, H);
+            if (preweighted) WeightedUnpermuteVf<true, true>(data, w, K, H);
+            else if (common.sharedExpertNum) WeightedUnpermuteVf<true>(data, w, K, H);
             else WeightedUnpermuteVf<false>(data, w, K, H);
         }
         SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
         DataCopy(output[token * H], tile, H);
         SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID0>();
+        if constexpr (Window) {
+            consecutiveMisses = 0U;
+            done.mask |= 1U << i;
+            ++done.count;
+        }
     }
-    return range.count;
+    if constexpr (Window) return done;
+    return {range.count, 0U};
 }
 #endif
 
-// Early reduction never waits on a remote peer. An incomplete token and its
-// suffix are consumed after the handshake, including any real 0xffff values.
-__aicore__ inline uint32_t ReduceReadyPrefix(const TokenUnpermuteConfig& context,
-                                             const MoeStageCommonConfig& common, const Params& params)
+// Early reduction never waits on a remote peer. All remaining tokens,
+// including any real 0xffff values, are consumed after the handshake.
+__aicore__ inline EarlyReduction ReduceReadyPrefix(const TokenUnpermuteConfig& context,
+                                                   const MoeStageCommonConfig& common, const Params& params)
 {
 #if defined(__DAV_C310__)
-    if (params.tilingData->earlyReduce == 0U) return 0U;
+    if (params.tilingData->earlyReduce == 0U) return {};
     const auto range = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
-    if (!range.count) return 0U;
+    if (!range.count) return {};
+    if (HybridWindow(*params.tilingData) && params.rmsWeight == nullptr && range.count <= HYBRID_WINDOW_ROWS &&
+        range.start / L1_TILE_M_256 == (range.start + range.count - 1U) / L1_TILE_M_256) {
+        return ReduceFlashRows<true, false, true>(range, common, params);
+    }
     return params.rmsWeight != nullptr ? ReduceFlashRows<true, true>(range, common, params)
                                        : ReduceFlashRows<true, false>(range, common, params);
 #else
-    return 0U;
+    return {};
 #endif
 }
 
@@ -484,16 +611,17 @@ __aicore__ inline void RecycleCombineRows(const TokenUnpermuteConfig& context,
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                        const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, uint32_t completed = 0U)
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, EarlyReduction completed = {})
 {
     if constexpr (g_coreType == AIC) {
         return;
     }
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
-    tokenRange.start += completed;
-    tokenRange.count -= completed;
-    if (tokenRange.count == 0U) {
-        return;
+    if (tokenRange.count == completed.count) return;
+    if (completed.mask == 0U) {
+        tokenRange.start += completed.count;
+        tokenRange.count -= completed.count;
+        completed.count = 0U;
     }
 #if defined(__DAV_C310__)
     if (params.rmsWeight != nullptr) {
@@ -520,7 +648,7 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         }
 #if defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
         if (common.sharedExpertNum == 1U && TryFusedTokenUnpermute<true, Gmm1TileM>(
-                                                common, params, scratch, bufferConfig, tokenRange, expandedX, output)) {
+                common, params, scratch, bufferConfig, tokenRange, expandedX, output, completed)) {
             return;
         }
 #endif
@@ -534,7 +662,7 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
                                                                                           : bufferConfig.tokensPerBatch;
         ProcessTokenUnpermuteBatch<CombineMode, TopkWeightsType, TopkWeightsPrefetch, Gmm1TileM>(
             context, common, params, scratch, bufferConfig, expandedX, output, jobOffset, batchTokenOffset,
-            batchTokenCount, outputBufferEvent);
+            batchTokenCount, outputBufferEvent, completed.mask);
     }
     WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);
 }

@@ -176,6 +176,7 @@ struct MegaMoeOptimizedTilingData {
     float clampLimit;
     uint8_t groupedMatmulMode;
     uint8_t hybridSchedule{0};  // Opt-in EP64 schedule, in pre-existing padding before topoType.
+    uint16_t hybridFeatures{0};  // Host-selected Part21–23 bits. topoType stays at byte 56.
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
 

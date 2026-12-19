@@ -70,13 +70,21 @@ __aicore__ inline uint32_t FlashPeerQueueMask(uint32_t rank, uint32_t ranksPerNo
     return mask;
 }
 
+__aicore__ inline void WaitFlashSliceReady(__gm__ int32_t* ready, int32_t required,
+                                           OptimizedAscendTimerDevice& timer)
+{
+    OptimizedAscendTimerWaitScope wait(timer.Enabled() ? &timer : nullptr, OptimizedAscendTimer::AIV_COMBINE_WAIT);
+    WaitUntilGmFlagAtLeast(ready, required);
+}
+
 // Dispatch is contiguous by [expert][source]. Only complete BF16 rows enter
 // this function. A slice can start or finish in the middle of a peer range.
 __aicore__ inline uint32_t SendFlashPeerSlice(const MoeStageCommonConfig& common, const Params& params,
                                               const LocalTensor<int32_t>& prefix, uint32_t job, uint32_t queueMask,
                                               uint32_t expert, uint32_t first, uint32_t rows,
                                               const WaveCombineBufferConfig& buffers, WaveCombineScratch& scratch,
-                                              uint32_t& rowSequence, OptimizedAscendTimerDevice& timer)
+                                              uint32_t& rowSequence, OptimizedAscendTimerDevice& timer,
+                                              __gm__ int32_t* deferredReady = nullptr, int32_t required = 0)
 {
     uint32_t posted = 0U;
     for (uint32_t bank = 0U; bank < 2U; ++bank) {
@@ -86,6 +94,13 @@ __aicore__ inline uint32_t SendFlashPeerSlice(const MoeStageCommonConfig& common
         const uint32_t hi = static_cast<uint32_t>(prefix.GetValue(idx));
         const auto range = ClipFlashPeerRows(lo, hi, first, first + rows);
         if (range.count == 0U) continue;
+        // The dispatch prefix is already resident in this owner's UB. Only
+        // the first nonempty peer needs the slice's FIX publication, even
+        // if it falls back to MTE. Never read an output row before that wait.
+        if (deferredReady != nullptr) {
+            WaitFlashSliceReady(deferredReady, required, timer);
+            deferredReady = nullptr;
+        }
         const bool useQueue = (queueMask & (1U << bank)) != 0U;
         OptimizedAscendTimerTileScope span(
             timer.Enabled() ? &timer : nullptr,

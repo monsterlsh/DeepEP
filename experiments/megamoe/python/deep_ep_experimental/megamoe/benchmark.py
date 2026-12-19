@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 
+from .hybrid_schedule import Hybrid, effective_schedule
 from .timer.w4a8.__main__ import parse_ranks
 from .performance import aligned_forward, alignment_config, collect_profile, summarize_rounds
 
@@ -269,8 +270,11 @@ def check_hybrid_schedule(options, resources, model, routed, queues):
     expected = dict(peer_put=1, combine_banks=banks, combine_bank_bytes=stride,
                     routed_bits=4 if routed == "a4w4" else 8)
     expected["hybrid_schedule"] = options.get("hybrid_schedule", 0)
-    expected["hybrid_leading"] = int(resources["prepared_bs"] <= 256 and expected["hybrid_schedule"] & 1)
-    expected["hybrid_progress"] = int(resources["prepared_bs"] > 256 and bool(expected["hybrid_schedule"] & 2))
+    enabled = effective_schedule(expected["hybrid_schedule"], routed, model["num_experts"],
+                                 resources["prepared_bs"], banks == 2)
+    expected["hybrid_effective"] = enabled
+    expected["hybrid_leading"] = int(bool(enabled & Hybrid.LEADING))
+    expected["hybrid_progress"] = int(bool(enabled & Hybrid.PROGRESS))
     if not queues or any(schedule.get(k) != v for k, v in expected.items()):
         raise RuntimeError(f"Hybrid schedule mismatch: reserved={queues} expected={expected} actual={schedule}")
     if resources["symmetric_buffer_bytes"] < banks * stride:

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from deep_ep._runtime import Runtime, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
+from .hybrid_schedule import ALL as HYBRID_ALL
 from .validation import check_routing, collective_check
 
 if TYPE_CHECKING:
@@ -159,7 +160,7 @@ class SymmBuffer:
             if dispatch_slots == 1:
                 raise ValueError("dispatch_slots must be 0 (automatic) or 2..6")
             integer("a4_mte_schedule", a4_mte_schedule, 0, 7)
-            integer("hybrid_schedule", hybrid_schedule, 0, 3)
+            integer("hybrid_schedule", hybrid_schedule, 0, HYBRID_ALL)
             if hybrid_schedule and (size != 64 or ranks_per_node != 8 or combine_transport != "hybrid"
                                     or num_shared_experts != 1 or a4_mte_schedule or wave_groups == 1):
                 raise ValueError("hybrid_schedule requires EP64 Hybrid, eight ranks/node, S1 and multi-group waves")
